@@ -1,0 +1,5 @@
+10
+2026-12-07
+cd8a275534437618
+# Build number, the day it was given, and the fingerprint of the sources it
+# belongs to. Written by build.rs; keep it under version control.
