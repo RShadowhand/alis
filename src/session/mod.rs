@@ -1,5 +1,6 @@
 //! A terminal session: a vt100 screen fed by one of the backends.
 
+mod charset;
 pub mod native;
 pub mod pty;
 
@@ -189,6 +190,8 @@ pub struct Session {
     /// Pass-through mode: every key (the prefix key included) goes to the
     /// program in this pane, e.g. a tmux running on the remote side.
     pub passthrough: bool,
+    /// The character sets the program has selected (line drawing).
+    charsets: charset::Charsets,
     io: Io,
     autofill: Option<Autofill>,
 }
@@ -274,6 +277,7 @@ impl Session {
             cwd_reported: false,
             copied: None,
             passthrough: false,
+            charsets: charset::Charsets::default(),
             io,
             autofill: None,
         }
@@ -429,7 +433,7 @@ impl Session {
 
     /// Feed backend output into the terminal emulator.
     pub fn feed(&mut self, data: &[u8]) {
-        self.parser.process(data);
+        self.parser.process(&self.charsets.translate(data));
         let cb = self.parser.callbacks_mut();
         let replies = std::mem::take(&mut cb.replies);
         if let Some(dir) = cb.cwd.take() {

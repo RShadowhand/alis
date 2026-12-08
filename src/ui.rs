@@ -539,9 +539,26 @@ fn draw_files(frame: &mut Frame, b: &mut Browser, geom: &mut Geom, id: PaneId, a
         let style = if b.is_error { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Gray) };
         put(buf, area.x, y, &fit(&b.message, area.width as usize), style, area.width);
     }
-    let hint = "Tab side  Enter open/copy  c copy\u{2192}other side  g go to  s/S sort  / filter  . dotfiles  m mkdir  r rename  d delete  R refresh  Esc cancel";
-    put(buf, area.x, y + 1, &fit(hint, area.width as usize), dim(), area.width);
+    // The keys only stand out where they would be taken: in the focused pane.
+    let key = if focused { hint_key(Style::new()) } else { dim() };
+    put_hints(buf, area.x, y + 1, &FILE_KEYS, key, dim(), area.right());
 }
+
+/// The keys of the file browser, as listed under it.
+const FILE_KEYS: [(&str, &str); 12] = [
+    ("Tab", "side"),
+    ("Enter", "open/copy"),
+    ("c", "copy\u{2192}other side"),
+    ("g", "go to"),
+    ("s/S", "sort"),
+    ("/", "filter"),
+    (".", "dotfiles"),
+    ("m", "mkdir"),
+    ("r", "rename"),
+    ("d", "delete"),
+    ("R", "refresh"),
+    ("Esc", "cancel"),
+];
 
 /// Draws one side of the file browser; returns the clickable list area and
 /// the clickable column headers.
@@ -650,6 +667,95 @@ fn draw_panel(
     (list, headers)
 }
 
+/// What can follow the prefix key, as (key, what it does), in the order the
+/// status bar lists them while the prefix is armed.
+const PREFIX_KEYS: [(&str, &str); 20] = [
+    ("|", "split right"),
+    ("-", "split down"),
+    ("arrows", "focus"),
+    ("Ctrl+arrows", "resize"),
+    ("x", "close"),
+    ("z", "zoom"),
+    ("S", "sync input"),
+    ("W", "save layout"),
+    ("y", "clipboard"),
+    ("c", "local tab"),
+    ("n/p/1-9", "tabs"),
+    ("f", "sftp"),
+    ("g", "scp"),
+    ("r", "reconnect"),
+    ("m", "mouse"),
+    ("t", "sidebar"),
+    ("b", "collapse"),
+    (",", "settings"),
+    ("?", "help"),
+    ("q", "quit"),
+];
+
+/// The keys of the sidebar, as the status bar lists them while it has the focus.
+const SIDEBAR_KEYS: [(&str, &str); 14] = [
+    ("Enter", "connect"),
+    ("v/s", "split"),
+    ("g", "grid"),
+    ("f", "sftp"),
+    ("a", "add"),
+    ("n", "folder"),
+    ("e", "edit"),
+    ("d", "delete"),
+    ("/", "filter"),
+    ("i", "import"),
+    ("x", "export"),
+    ("b", "collapse"),
+    ("?", "help"),
+    ("q", "quit"),
+];
+
+/// The prefix keys worth knowing first: what the status bar lists while a
+/// pane has the focus and nothing is going on.
+const IDLE_KEYS: [(&str, &str); 8] = [
+    ("| -", "split"),
+    ("arrows", "focus"),
+    ("x", "close"),
+    ("z", "zoom"),
+    ("S", "sync"),
+    ("f", "sftp"),
+    ("t", "sidebar"),
+    ("?", "help"),
+];
+
+/// How a key looks in a row of hints.
+fn hint_key(base: Style) -> Style {
+    base.fg(Color::Yellow).bold()
+}
+
+/// Key hints in a row up to column `right`, the keys picked out in the `key`
+/// style. A hint that does not fit whole is left out; an ellipsis marks the cut.
+/// A hint without a key is plain text, and is shortened rather than left out.
+fn put_hints(buf: &mut Buffer, mut x: u16, y: u16, hints: &[(&str, &str)], key: Style, text: Style, right: u16) {
+    for (i, (name, what)) in hints.iter().enumerate() {
+        let gap = if i == 0 { 0 } else { 2 };
+        let lead = if name.is_empty() { 0 } else { name.width() + 1 };
+        let width = gap + (lead + what.width()) as u16;
+        // Unless it is the last one, keep room to say that more would follow.
+        let reserve = if i + 1 == hints.len() { 0 } else { 2 };
+        if x + width + reserve > right {
+            let room = right.saturating_sub(x + gap);
+            if name.is_empty() && room > 4 {
+                put(buf, x + gap, y, &fit(what, room as usize), text, room);
+                return;
+            }
+            let mark = if i == 0 { "\u{2026}" } else { " \u{2026}" };
+            put(buf, x, y, mark, text, right.saturating_sub(x));
+            return;
+        }
+        x += gap;
+        if !name.is_empty() {
+            x = put(buf, x, y, name, key, right - x) + 1;
+        }
+        x = put(buf, x, y, what, text, right - x);
+    }
+}
+
 fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
     let buf = frame.buffer_mut();
     let bar = Style::new().bg(BAR_BG).fg(Color::Gray);
@@ -657,31 +763,56 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
     if app.status.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
         app.status = None;
     }
+    if app.prefix_armed {
+        // Shown even over a message: this is the moment the keys are looked for.
+        put_hints(buf, area.x + 1, area.y, &PREFIX_KEYS, hint_key(bar), bar, area.right() - 1);
+        return;
+    }
     if let Some((text, _)) = &app.status {
         put(buf, area.x + 1, area.y, &fit(text, area.width as usize - 2), bar.fg(Color::Yellow), area.width - 1);
         return;
     }
     let p = prefix_name(app);
+    if app.focus == Focus::Sidebar {
+        let hints: Vec<(&str, &str)> = if app.sidebar.filtering {
+            vec![("", "type to filter"), ("Enter", "keep"), ("Esc", "clear")]
+        } else {
+            let more = [(p.as_str(), "prefix"), ("right-click", "menu")];
+            SIDEBAR_KEYS.iter().chain(&more).copied().collect()
+        };
+        put_hints(buf, area.x + 1, area.y, &hints, hint_key(bar), bar, area.right() - 1);
+        return;
+    }
     let fkey = app.config.settings.passthrough_fkey();
     let focused = app.focused_pane().filter(|_| app.focus == Focus::Pane);
     let passthrough =
         focused.is_some_and(|id| matches!(app.panes.get(&id), Some(PaneKind::Term(s)) if s.passthrough));
-    let text = if passthrough {
-        format!("PASS-THROUGH: every key goes to this pane, {p} included (tmux, screen ...).   F{fkey} returns the keys to Alis.")
-    } else if app.prefix_armed {
-        "| split right  - split down  arrows focus  Ctrl+arrows resize  x close  z zoom  S sync input  W save layout  y clipboard  c local tab  n/p/1-9 tabs  f sftp  g scp  r reconnect  m mouse  t sidebar  b collapse  , settings  ? help  q quit".to_string()
-    } else if app.focus == Focus::Sidebar {
-        if app.sidebar.filtering {
-            "type to filter   Enter keep   Esc clear".to_string()
-        } else {
-            format!("Enter connect  v/s split  g grid  f sftp  a add  n folder  e edit  d delete  / filter  i import  x export  b collapse  ? help  q quit  \u{2502} {p} prefix  \u{2502} right-click: menu")
-        }
+    let fkey = format!("F{fkey}");
+    let (said, sync_off, help);
+    let hints: Vec<(&str, &str)> = if passthrough {
+        said = format!("PASS-THROUGH: every key goes to this pane, {p} included (tmux, screen ...)");
+        vec![("", &said), (&fkey, "returns the keys to Alis")]
     } else if focused.is_some_and(|id| app.synced(id)) {
-        format!("SYNC: typing goes to all terminal panes of this tab ({p} S turns it off)   {p} ? help   F{fkey} pass-through")
+        (sync_off, help) = (format!("{p} S"), format!("{p} ?"));
+        vec![
+            ("", "SYNC: typing goes to all terminal panes of this tab"),
+            (&sync_off, "turns it off"),
+            (&help, "help"),
+            (&fkey, "pass-through"),
+        ]
     } else {
-        format!("{p} then:  | - split   arrows focus   x close   z zoom   S sync   f sftp   t sidebar   ? help      F{fkey} pass-through (nested tmux)   wheel: scrollback   drag: copy   right-click: paste")
+        // First what follows the prefix, then what works as it is.
+        let before = [(p.as_str(), "then:")];
+        let after = [
+            ("", "\u{2502}"),
+            (fkey.as_str(), "pass-through (nested tmux)"),
+            ("wheel", "scrollback"),
+            ("drag", "copy"),
+            ("right-click", "paste"),
+        ];
+        before.iter().chain(&IDLE_KEYS).chain(&after).copied().collect()
     };
-    put(buf, area.x + 1, area.y, &fit(&text, area.width as usize - 2), bar, area.width - 1);
+    put_hints(buf, area.x + 1, area.y, &hints, hint_key(bar), bar, area.right() - 1);
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -840,54 +971,56 @@ fn draw_form(frame: &mut Frame, geom: &mut Geom, area: Rect, f: &Form) {
     draw_buttons(frame.buffer_mut(), geom, inner, inner.bottom().saturating_sub(1), &labels, None);
 }
 
+/// The help. In its text, whatever stands between backticks is a key.
 fn draw_help(frame: &mut Frame, geom: &mut Geom, area: Rect, p: &str, k: &str, scroll: &mut usize) {
     let text = format!(
-        "PREFIX KEY: {p}   (press it, release, then one of the keys below)\n\
+        "PREFIX KEY: `{p}`   (press it, release, then one of the keys below)\n\
          \n\
-         Panes        |  %  v    split right (new session to the same host)\n\
-         \x20            -  \"  s    split down\n\
-         \x20            arrows / h j k l   move focus      o  next pane\n\
-         \x20            Ctrl+arrows        resize          z  zoom / unzoom\n\
-         \x20            x  close pane      r  reconnect a closed pane\n\
-         \x20            S  synchronize: type into ALL terminal panes of the tab\n\
-         Tabs         c  new local-shell tab    n / p  next / previous\n\
-         \x20            1-9  go to tab            X  close tab\n\
-         \x20            W  save this tab's layout as a preset (shown in the sidebar)\n\
-         Files        f  SFTP browser for this pane's host, opened in the directory\n\
+         Panes        `|`  `%`  `v`    split right (new session to the same host)\n\
+         \x20            `-`  `\"`  `s`    split down\n\
+         \x20            `arrows` / `h j k l`   move focus      `o`  next pane\n\
+         \x20            `Ctrl+arrows`        resize          `z`  zoom / unzoom\n\
+         \x20            `x`  close pane      `r`  reconnect a closed pane\n\
+         \x20            `S`  synchronize: type into ALL terminal panes of the tab\n\
+         Tabs         `c`  new local-shell tab    `n` / `p`  next / previous\n\
+         \x20            `1-9`  go to tab            `X`  close tab\n\
+         \x20            `W`  save this tab's layout as a preset (shown in the sidebar)\n\
+         Files        `f`  SFTP browser for this pane's host, opened in the directory\n\
          \x20               the shell is in (when the shell reports it)\n\
-         \x20            g  scp through the system binary\n\
-         Scrollback   PgUp / [  page up   (also Shift+PgUp/PgDn, mouse wheel)\n\
-         Other        t / Tab  sidebar \u{21c4} pane    b  collapse / expand sidebar\n\
-         \x20            m  mouse mode on/off      ,  settings\n\
-         \x20            y  clipboard: built-in / terminal only (OSC 52)\n\
+         \x20            `g`  scp through the system binary\n\
+         Scrollback   `PgUp` / `[`  page up   (also `Shift+PgUp/PgDn`, mouse wheel)\n\
+         Other        `t` / `Tab`  sidebar \u{21c4} pane    `b`  collapse / expand sidebar\n\
+         \x20            `m`  mouse mode on/off      `,`  settings\n\
+         \x20            `y`  clipboard: built-in / terminal only (OSC 52)\n\
          \x20               terminal only needs a terminal that accepts OSC 52;\n\
          \x20               mintty / wsltty: AllowSetSelection=yes in its config\n\
-         \x20            L  lock vault             K  set / remove master password\n\
-         \x20            q  quit                   {p} {p}  send {p} to the pane\n\
+         \x20            `L`  lock vault             `K`  set / remove master password\n\
+         \x20            `q`  quit                   `{p} {p}`  send {p} to the pane\n\
          \n\
-         NESTED TMUX  {k} toggles pass-through for the focused pane: every key, the\n\
+         NESTED TMUX  `{k}` toggles pass-through for the focused pane: every key, the\n\
          \x20            prefix included, goes to the pane, so a tmux or screen running\n\
-         \x20            in it gets its own {p}. {k} again gives the keys back.\n\
+         \x20            in it gets its own {p}. `{k}` again gives the keys back.\n\
          \n\
-         SIDEBAR      Enter connect in new tab   v / s  connect in a split\n\
-         \x20            f  SFTP browser   F  SFTP in split   t  scp   l  local shell\n\
-         \x20            g  folder: all its hosts in one tiled tab   host: 2x2 grid\n\
-         \x20            a  add   n  new folder   e  edit / move   d  delete\n\
-         \x20            J / K  reorder   /  filter   \u{2190}/\u{2192} fold   < / >  fold all\n\
-         \x20            i  import   x  export   (share with other Alis users)\n\n         \x20               import also reads ~/.ssh/config and mRemoteNG's confCons.xml\n\
-         \x20            b  collapse the sidebar (or click \u{ab} / the strip)\n\
+         SIDEBAR      `Enter` connect in new tab   `v` / `s`  connect in a split\n\
+         \x20            `f`  SFTP browser   `F`  SFTP in split   `t`  scp   `l`  local shell\n\
+         \x20            `g`  folder: all its hosts in one tiled tab   host: 2x2 grid\n\
+         \x20            `a`  add   `n`  new folder   `e`  edit / move   `d`  delete\n\
+         \x20            `J` / `K`  reorder   `/`  filter   `\u{2190}/\u{2192}` fold   `<` / `>`  fold all\n\
+         \x20            `i`  import   `x`  export   (share with other Alis users)\n\
+         \x20               import also reads ~/.ssh/config and mRemoteNG's confCons.xml\n\
+         \x20            `b`  collapse the sidebar (or click \u{ab} / the strip)\n\
          \n\
-         SFTP         g  go to a directory by typing its path (or click the path)\n\
-         \x20            s  sort by name / size / date   S  reverse   /  filter\n\
-         \x20            .  show / hide dotfiles   click a column header to sort\n\
+         SFTP         `g`  go to a directory by typing its path (or click the path)\n\
+         \x20            `s`  sort by name / size / date   `S`  reverse   `/`  filter\n\
+         \x20            `.`  show / hide dotfiles   click a column header to sort\n\
          \n\
-         MOUSE        click: focus pane, tab or connection   double-click: connect\n\
-         \x20            right-click: paste into a terminal; menu in sidebar / files\n\
-         \x20            drag a border: resize   drag in a pane: select + copy\n\
-         \x20            wheel: scrollback. Apps that use the mouse (vim, htop, mc)\n\
-         \x20            receive it directly; hold Shift to select text instead.\n\
+         MOUSE        `click`: focus pane, tab or connection   `double-click`: connect\n\
+         \x20            `right-click`: paste into a terminal; menu in sidebar / files\n\
+         \x20            `drag a border`: resize   `drag in a pane`: select + copy\n\
+         \x20            `wheel`: scrollback. Apps that use the mouse (vim, htop, mc)\n\
+         \x20            receive it directly; hold `Shift` to select text instead.\n\
          \n\
-         \u{2191} / \u{2193} / wheel scroll this help. Any other key closes it."
+         `\u{2191}` / `\u{2193}` / `wheel` scroll this help. Any other key closes it."
     );
     let lines: Vec<&str> = text.split('\n').collect();
     let rect = centered(area, 82, lines.len() as u16 + 2);
@@ -901,13 +1034,21 @@ fn draw_help(frame: &mut Frame, geom: &mut Geom, area: Rect, p: &str, k: &str, s
         if y >= inner.bottom() {
             break;
         }
-        let head = line.starts_with(|c: char| c.is_ascii_uppercase());
-        if head && line.len() > 13 && line.is_char_boundary(13) {
-            let (a, b) = line.split_at(13);
-            let x = put(buf, inner.x, y, a, Style::new().fg(ACCENT).bold(), inner.width);
-            put(buf, x, y, b, Style::new(), inner.right().saturating_sub(x));
-        } else {
-            put(buf, inner.x, y, line, Style::new(), inner.width);
+        // A line that begins a section has its name in front, 13 columns wide.
+        let mut head = if line.starts_with(|c: char| c.is_ascii_uppercase()) { 13 } else { 0 };
+        let mut x = inner.x;
+        for (n, part) in line.split('`').enumerate() {
+            let left = |x: u16| inner.right().saturating_sub(x);
+            if n % 2 == 1 {
+                x = put(buf, x, y, part, hint_key(Style::new()), left(x));
+                continue;
+            }
+            let cut = head.min(part.len());
+            let cut = if part.is_char_boundary(cut) { cut } else { 0 };
+            let (name, rest) = part.split_at(cut);
+            head = 0;
+            x = put(buf, x, y, name, Style::new().fg(ACCENT).bold(), left(x));
+            x = put(buf, x, y, rest, Style::new(), left(x));
         }
     }
     if *scroll + (inner.height as usize) < lines.len() {

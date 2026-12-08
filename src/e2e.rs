@@ -303,6 +303,15 @@ struct Env {
     _rt: tokio::runtime::Runtime,
 }
 
+/// One line of the screen as (text, text of the cells in the colour of a
+/// shortcut key).
+fn lit_row(buf: &ratatui::buffer::Buffer, y: u16) -> (String, String) {
+    use ratatui::style::{Color, Modifier};
+    let cells = (0..buf.area.width).map(|x| &buf[(x, y)]);
+    let lit = cells.clone().filter(|c| c.fg == Color::Yellow && c.modifier.contains(Modifier::BOLD));
+    (cells.map(|c| c.symbol()).collect(), lit.map(|c| c.symbol()).collect())
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("alis-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -362,10 +371,28 @@ impl Env {
         }
     }
 
-    fn screen(&mut self) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+    /// The file browser's line of keys as (text, text of the highlighted cells).
+    fn file_hints(&mut self) -> (String, String) {
+        let buf = self.buffer(110);
+        let row = (0..buf.area.height).find(|y| lit_row(&buf, *y).0.contains("Tab side"));
+        lit_row(&buf, row.expect("the file browser lists its keys"))
+    }
+
+    /// The bottom line as (text, text of the highlighted cells).
+    fn status_bar(&mut self, width: u16) -> (String, String) {
+        let buf = self.buffer(width);
+        lit_row(&buf, buf.area.height - 1)
+    }
+
+    /// What is drawn, colours included.
+    fn buffer(&mut self, width: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, 34)).unwrap();
         terminal.draw(|f| ui::draw(f, &mut self.app)).unwrap();
-        let buf = terminal.backend().buffer();
+        terminal.backend().buffer().clone()
+    }
+
+    fn screen(&mut self) -> String {
+        let buf = self.buffer(110);
         let mut out = String::new();
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
@@ -524,6 +551,14 @@ fn native_ssh_with_vault_autologin_splits_and_sftp() {
         _ => false,
     });
     assert!(env.screen().contains("remote.txt"));
+
+    // Its keys are listed in colour - as long as it is the pane they go to.
+    let (text, lit) = env.file_hints();
+    assert!(text.contains("Tab side  Enter open/copy  c copy\u{2192}other side  g go to"), "{text}");
+    assert!(lit.starts_with("TabEntercg"), "{lit}");
+    env.app.focus = crate::app::Focus::Sidebar;
+    assert_eq!(env.file_hints().1, "");
+    env.app.focus = crate::app::Focus::Pane;
 
     // Filter and sort the remote listing from the keyboard.
     let remote_names = |e: &Env| match e.app.panes.get(&pane) {
@@ -731,8 +766,23 @@ fn passthrough_synchronized_input_and_right_click_paste() {
     let mut env = setup("input", true);
     env.connect();
 
+    // Nothing going on: the first prefix keys, then what works without it.
+    env.app.status = None;
+    let (text, lit) = env.status_bar(260);
+    let idle = " Ctrl+B then:  | - split  arrows focus  x close  z zoom  S sync  f sftp  t sidebar  ? help  \u{2502}  \
+                F12 pass-through (nested tmux)  wheel scrollback  drag copy  right-click paste";
+    assert_eq!(text.trim_end(), idle);
+    assert_eq!(lit, "Ctrl+B| -arrowsxzSft?F12wheeldragright-click");
+
     env.key(KeyCode::F(12));
     assert!(env.screen().contains("PASS-THROUGH"));
+    env.app.status = None;
+    let (text, lit) = env.status_bar(260);
+    assert!(text.contains("Ctrl+B included (tmux, screen ...)  F12 returns the keys to Alis"), "{text}");
+    assert_eq!(lit, "F12");
+    // In a narrow window the message is shortened, not dropped.
+    let (text, _) = env.status_bar(50);
+    assert!(text.starts_with(" PASS-THROUGH: every key") && text.trim_end().ends_with('\u{2026}'), "{text}");
     env.ctrl('b');
     assert!(!env.app.prefix_armed, "the prefix must go to the pane");
     env.key(KeyCode::Char('x')); // would be "close pane" after a prefix
@@ -753,6 +803,10 @@ fn passthrough_synchronized_input_and_right_click_paste() {
     env.ctrl('b');
     env.key(KeyCode::Char('S'));
     assert_eq!(env.screen().matches("[SYNC]").count(), 3, "tab label + two pane titles");
+    env.app.status = None;
+    let (text, lit) = env.status_bar(260);
+    assert!(text.starts_with(" SYNC: typing goes to all terminal panes of this tab  Ctrl+B S turns it off"), "{text}");
+    assert_eq!(lit, "Ctrl+B SCtrl+B ?F12");
     env.type_text("to-everyone");
     env.pump("typed into both", |e| e.screen().matches("to-everyone").count() == 2);
 
@@ -1330,4 +1384,83 @@ fn master_password_is_asked_at_startup() {
     env.app.vault.lock();
     env.app.startup(None);
     assert!(env.app.modals.is_empty() && env.app.vault.is_unlocked());
+}
+
+/// While the prefix is armed the status bar lists what can follow, with the
+/// keys in colour.
+#[test]
+fn shortcut_keys_are_highlighted_in_the_hints() {
+    let mut env = setup("hints", false);
+    fn bar(env: &mut Env, width: u16) -> (String, String) {
+        env.status_bar(width)
+    }
+
+    // The sidebar has the focus: its keys, the prefix and the mouse.
+    assert!(env.app.focus == crate::app::Focus::Sidebar);
+    let (text, lit) = bar(&mut env, 260);
+    assert!(text.starts_with(" Enter connect  v/s split  g grid  f sftp  a add"), "{text}");
+    assert!(text.trim_end().ends_with("? help  q quit  Ctrl+B prefix  right-click menu"), "{text}");
+    assert_eq!(lit, "Enterv/sgfaned/ixb?qCtrl+Bright-click");
+    env.key(KeyCode::Char('/'));
+    let (text, lit) = bar(&mut env, 110);
+    assert_eq!(text.trim(), "type to filter  Enter keep  Esc clear");
+    assert_eq!(lit, "EnterEsc");
+    env.key(KeyCode::Esc);
+
+    env.ctrl('b');
+    let (text, lit) = bar(&mut env, 110);
+    assert!(text.starts_with(" | split right  - split down  arrows focus  Ctrl+arrows resize  x close"), "{text}");
+    assert_eq!(lit, "|-arrowsCtrl+arrowsxzS", "only the keys are in colour");
+    // Too narrow for all of them: cut between two hints, never inside one.
+    assert!(text.trim_end().ends_with("z zoom  S sync input \u{2026}"), "{text}");
+    let (text, lit) = bar(&mut env, 260);
+    assert!(text.trim_end().ends_with(", settings  ? help  q quit"), "{text}");
+    assert!(lit.ends_with("n/p/1-9fgrmtb,?q"), "{lit}");
+
+    // A message does not hide them; it is there again once a key was chosen.
+    env.app.notify("something happened".to_string());
+    assert!(bar(&mut env, 110).0.contains("split right"));
+    env.key(KeyCode::Esc);
+    let (text, _) = bar(&mut env, 110);
+    assert!(!env.app.prefix_armed && text.contains("something happened"), "{text}");
+
+    // The help marks its keys the same way.
+    env.key(KeyCode::Char('?'));
+    let buf = env.buffer(110);
+    let rows: Vec<(String, String)> = (0..buf.area.height).map(|y| lit_row(&buf, y)).collect();
+    let lit = |needle: &str| {
+        let row = rows.iter().find(|(text, _)| text.contains(needle));
+        row.unwrap_or_else(|| panic!("no help line with {needle:?}")).1.clone()
+    };
+    assert_eq!(lit("PREFIX KEY:"), "Ctrl+B");
+    assert_eq!(lit("split right (new session"), "|%v");
+    assert_eq!(lit("move focus"), "arrowsh j k lo");
+    assert_eq!(lit("page up"), "PgUp[Shift+PgUp/PgDn");
+    assert_eq!(lit("send Ctrl+B to the pane"), "qCtrl+B Ctrl+B");
+    // Columns are where they were: the marks take no room.
+    let column = |needle: &str| rows.iter().find_map(|(text, _)| text.find(needle)).unwrap();
+    assert_eq!(column("| "), column("- "));
+    assert_eq!(column("split right"), column("split down"));
+}
+
+/// Programs that draw frames with the terminal's line-drawing character set
+/// (curses: sngrep, dialog ...) get lines, not the letters that stand for them.
+#[test]
+fn line_drawing_character_set() {
+    let mut env = setup("lines", false);
+    env.app.config.settings.shell =
+        if cfg!(windows) { "cmd /c echo ready".into() } else { "sh -c 'echo ready'".into() };
+    env.app.open_local(Place::NewTab);
+    env.pump("pty output", |e| e.screen().contains("ready"));
+    let pane = env.app.focused_pane().unwrap();
+    // As sngrep sends it, in pieces: a frame with a title, colours in between.
+    for part in ["\r\n\x1b(0lqq", "wqqk\x1b(B\r\n\x1b", "(0x\x1b(B q\x1b[32m\x1b(", "0x\x1b[0m\x1b(B x\x1b(0x\r\nmqqvqqj\x1b(B\r\nxq\r\n"] {
+        env.app.handle(AppEvent::Output(pane, part.as_bytes().to_vec()));
+    }
+    let screen = env.screen();
+    for line in ["\u{250c}\u{2500}\u{2500}\u{252c}\u{2500}\u{2500}\u{2510}", "\u{2502} q\u{2502} x\u{2502}", "\u{2514}\u{2500}\u{2500}\u{2534}\u{2500}\u{2500}\u{2518}", "xq"] {
+        assert!(screen.lines().any(|l| l.contains(line)), "missing {line:?} in:\n{screen}");
+    }
+    // Windows: let the pane's process end before the pane goes away.
+    env.pump("pty exit", |e| e.screen().contains("closed"));
 }
