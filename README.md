@@ -15,8 +15,16 @@ One binary, runs on Linux, macOS and Windows.
 
 ## Features
 
-- **Connection tree** with (nested) folders, filter (`/`), reordering, right-click menus,
-  and a sidebar that collapses to a thin strip when you want the room for terminals.
+- **Connection tree** with (nested) folders, search (`/`), reordering, right-click menus,
+  a quick view of the selected connection, and a sidebar that collapses to a thin strip
+  when you want the room for terminals (see [Connection list](#connection-list)).
+- **External programs**: start WinSCP, a browser, `ping` or anything else for the
+  selected connection, in a pane or in its own window
+  (see [External programs](#external-programs)).
+- **Search in a pane** (`prefix F3`): finds text on screen and in the scrollback
+  (see [Search in a pane](#search-in-a-pane)).
+- **Colour themes**: eight built in, and an editor for making your own
+  (see [Colour themes](#colour-themes)).
 - **Import / export**: share connections with other Alis users as one file, optionally
   including the stored passwords (encrypted with a file password you choose). Also
   imports `~/.ssh/config` and **mRemoteNG**'s connection file, passwords included
@@ -109,8 +117,10 @@ Press it, release, then:
 | `n` `p` `1`–`9` | next / previous / numbered tab |
 | `f` | SFTP browser for the pane's host, in the shell's current directory |
 | `g` | scp transfer through the system binary |
-| `r` | reconnect a closed pane |
+| `e` | external programs, for the pane's host |
+| `r` | reconnect a closed pane (an external program: run it again) |
 | `PgUp` / `[` | scroll back (also Shift+PgUp/PgDn and the wheel) |
+| `F3` / `/` | search the pane's text, scrollback included |
 | `S` | synchronized input on / off for this tab |
 | `W` | save this tab's layout as a preset |
 | `t` / Tab | switch between sidebar and panes |
@@ -118,6 +128,7 @@ Press it, release, then:
 | `m` | mouse mode on / off |
 | `y` | clipboard: built-in / terminal only |
 | `,` | settings |
+| `T` | colour themes: choose one, or make your own in the editor |
 | `L` / `K` | lock the vault / set, change or remove the master password |
 | `?` | help |
 | `q` | quit |
@@ -128,7 +139,9 @@ configurable in the settings; `prefix P` also turns it on).
 
 Sidebar: `Enter` connect in a new tab (or open a preset) · `v` / `s` connect in a split ·
 `g` grid · `f` SFTP · `t` scp · `l` local shell · `a` add · `n` new folder ·
-`e` edit / move to another folder · `d` delete · `J` / `K` reorder · `/` filter ·
+`e` edit / move to another folder · `d` delete · `J` / `K` reorder ·
+`/` or `Ctrl+F` search · `o` open with an external program · `p` show the stored
+password · `D` addresses in the list on / off · `I` quick view on / off ·
 `←` / `→` fold · `<` / `>` fold / unfold all · `i` import · `x` export ·
 `b` collapse · `?` help · `q` quit. Right-click opens a menu with the same actions.
 
@@ -171,6 +184,141 @@ Alis cannot ask the remote shell where it is; it reads what the shell announces:
 A shell that announces neither gets the home directory, as does a directory the SFTP
 server cannot open (after `sudo -i` or inside a container the shell and the SFTP
 session do not see the same files). From there `g` goes anywhere by typing.
+
+## Connection list
+
+- **Search**: `/`, `Ctrl+F` or a click on the search line at the top of the list. Type
+  one or more words; all of them have to be found, in any order and any case, in a
+  connection's name, address, user name or description, or in the name of a folder or
+  preset. A folder that matches is shown with everything in it. `Enter` opens what is
+  selected and ends the search, `Tab` keeps the result on show so the other keys
+  (`f`, `e`, `o`, ...) can work on it, `Esc` clears it.
+- **Names only**: `D` hides the `user@host` shown after each name (and brings it back).
+- **Quick view**: the panel under the list shows the selected connection's name, host,
+  port, user, how it logs in (and whether a password is stored), which client it uses
+  and its description; for a folder, how many connections it holds. `I` hides it.
+
+Both switches are remembered, and are in the right-click menu of the list as well.
+
+## Search in a pane
+
+`prefix F3` (or `prefix /`) opens a search bar in the bottom border of the focused
+terminal pane. It searches while you type, ignoring case, through everything the pane
+still has: the screen and its scrollback. All matches are marked; the pane scrolls to
+the current one, starting with the newest.
+
+`Enter`, `↑` or `F3` go to the next older match, `↓` or `Shift+F3` to the next newer
+one, `PgUp` / `PgDn` scroll, `Esc` closes the bar and leaves the pane where the search
+took it. The next search in that pane starts with the same text. While the bar is open
+nothing you type reaches the program in the pane.
+
+## External programs
+
+`o` in the sidebar (or `prefix e` in a pane) lists your programs and starts the chosen
+one for that connection; **Add a program ...** at the end of the list defines a new one,
+`e` and `d` change and remove the selected one.
+
+A program is a name, a command line, and where it runs:
+
+- **a new tab** or **a split** — for terminal programs (`ping`, `mtr`, `telnet`,
+  `mosh`, ...). They run in a pane like a shell does; `prefix r` runs them again.
+- **its own window** — for programs with a window of their own (WinSCP, PuTTY, a
+  browser, a remote-desktop client). Alis starts them and leaves them alone.
+
+In the command line these stand for the connection's details:
+
+| | |
+| --- | --- |
+| `{host}` `{port}` `{user}` | address, port, user name |
+| `{target}` | `user@host` |
+| `{name}` | the connection's name in Alis |
+| `{key}` | its key file |
+| `{password}` | its stored password |
+
+Quote what has spaces in it. Examples:
+
+```
+ping {host}
+https://{host}/
+"C:\Program Files (x86)\WinSCP\WinSCP.exe" sftp://{user}:{password}@{host}:{port}/
+mstsc /v:{host}
+```
+
+- A command that is just an address (`https://...`, `rdp://...`) is opened with
+  whatever your system uses for it.
+- On Windows a program that is installed but not on the `PATH` is found by its name
+  alone when Windows knows it (the "App Paths" list that Start > Run uses): `winscp.exe
+  sftp://...` works without the folder.
+- In an address, user name and password are written the way addresses need them (`@`
+  becomes `%40` and so on), so special characters do no harm.
+- `{password}` is only filled in from a vault that is protected by a master password and
+  is open — the same rule as for [seeing a stored password](#vault). Keep in mind that
+  a password on a command line can be read by other programs running under your
+  account for as long as the started program runs.
+- A command without any of these needs no connection and starts from anywhere.
+
+The programs are kept in `config.json` (`tools`), and are not part of an export.
+
+## Colour themes
+
+`prefix T` lists the themes. Moving through the list shows each one at once, on the
+whole screen; `Enter` chooses it, `Esc` leaves things as they were. The settings
+(`prefix ,`) have the same choice.
+
+Built in: **default** and **light** use your terminal's own background and 16 colours
+(light is for terminals with a light background); **solarized dark**, **solarized
+light**, **gruvbox**, **nord**, **dracula** and **blackboard** bring their own
+background and need a terminal with 24-bit colour. Those six also give the programs in
+the panes their palette.
+
+### Themes of your own
+
+In the list, **New theme ...** opens the theme editor on a copy of the theme in use.
+`n` does the same for the selected theme, `e` edits a theme of yours (a built-in one is
+edited as a copy), `d` removes one of yours.
+
+The editor lists every part of a theme with what it is for and its colour. The whole
+screen is drawn in the colours being edited, and a strip in the editor shows the ones
+that may not be in view. Nothing is kept until you save.
+
+| Key | |
+| --- | --- |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | select a part (or click it) |
+| `Enter` | type a colour for it (a second click does the same) |
+| `r` `g` `b` / `R` `G` `B` | a little more / less red, green, blue |
+| `c` / `v` | copy the colour / paste it onto another part |
+| `t` | the terminal's own colour |
+| `d` | back to the colour of the theme this one started from |
+| `a` | the panes' sixteen colours: own ones, or all the terminal's |
+| `n` | the theme's name |
+| `s` | save, and switch to the theme |
+| `Esc` | leave (asks first when something was changed) |
+
+A colour is typed as `#rrggbb` (the `#` may be left out; `#rgb` works too), as a number
+of the 256-colour palette, as a name (`red`, `lightblue`, `gray`, ...) or as `default`
+for the colour of the terminal itself.
+
+The themes are kept in `config.json` under `themes`, each with its name, the built-in
+theme it started from (`base`) and its colours; they can be copied from one
+`config.json` to another, and a theme there may list only the colours that differ from
+its base. The parts: `fg` `bg` (text and background), `accent` `on_accent` (focused
+borders, the active tab), `bar_bg` `bar_fg` `bar_hi` (tab bar and status line),
+`sel_bg` `sel_fg` (the selected row), `dim` `soft` (less important text), `key`
+(shortcut keys in the hints), `notice` `ok` `error` `special` `dir`, `modal_bg`
+`field_bg` (dialogs), and `ansi0` ... `ansi15` (the 16 colours of programs in the
+panes).
+
+`"colors"` in the settings replaces single colours on top of whichever theme is chosen
+— for a tweak that should hold in every theme:
+
+```json
+"settings": {
+  "theme": "nord",
+  "colors": { "accent": "#ffaf00", "key": "lightgreen", "sel_bg": "238" }
+}
+```
+
+A name or colour there that cannot be used is reported when Alis starts.
 
 ## MSYS2, Git Bash, Cygwin
 
@@ -239,6 +387,13 @@ The first password you save creates the vault. You are asked for a master passwo
 
 `prefix K` switches between the two at any time.
 
+**Seeing a stored password**: `p` on a connection in the sidebar (or *Show password*
+in its right-click menu) shows the password and key passphrase stored for it, with a
+button to copy it. This only works when the vault is protected by a master password
+and is open: a locked vault asks for the master password first, and a vault without
+one refuses — anyone at your keyboard could otherwise read every password — and offers
+to set a master password instead.
+
 ## Sharing connections
 
 `x` in the sidebar writes an export file (everything, or just the selected folder /
@@ -300,6 +455,12 @@ moved to the new folder the first time Alis starts; old export files still impor
   keyboard layout types with AltGr (`@`, `{`, on Turkish layouts also `i`) arrive
   flagged Ctrl+Alt; Alis recognises them from the installed layouts and types them
   normally.
+- The terminal window's title names the active tab and, with more than one, which of
+  how many it is (`web1 (2/5) - Alis`). The title from before is put back on exit by
+  terminals that keep one (xterm's title stack: mintty, xterm, the Windows console);
+  in others the shell's next prompt usually sets it again.
+- An external program set to run in its own window gets no terminal: on Windows a
+  console program started that way stays invisible. Run those in a tab or a split.
 - Not implemented: port forwarding / X11 in the built-in client (use the system
   backend with `-L` / `-X` in "Extra ssh args"), other protocols (RDP, VNC, telnet),
   session logging.

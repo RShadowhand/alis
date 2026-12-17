@@ -1,9 +1,10 @@
 //! Rendering. Also records the geometry of clickable things in `app.geom`.
 
-use crate::app::{App, Confirm, FieldKind, Focus, Form, Geom, Menu, Modal, PaneKind};
+use crate::app::{App, Confirm, FieldKind, Focus, Form, Geom, Menu, Modal, PaneKind, ThemeEditor};
 use crate::layout::PaneId;
 use crate::session::{Session, Status};
 use crate::sftp::{Browser, Panel, SortKey, Which, human_size};
+use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -13,12 +14,13 @@ use ratatui::widgets::{Block, Clear, Widget};
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const ACCENT: Color = Color::Cyan;
-const BAR_BG: Color = Color::Indexed(236);
-const SEL_BG: Color = Color::Indexed(238);
+/// The colours of this frame.
+fn th() -> Theme {
+    crate::theme::current()
+}
 
 fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
+    Style::new().fg(th().dim)
 }
 
 /// Cut `text` to at most `width` columns, adding an ellipsis.
@@ -97,7 +99,9 @@ fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style, max: u16) -> 
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    crate::theme::set(app.shown_theme());
     let area = frame.area();
+    frame.buffer_mut().set_style(area, Style::new().fg(th().fg).bg(th().bg));
     if area.width < 20 || area.height < 6 {
         frame.render_widget(Clear, area);
         put(frame.buffer_mut(), 0, 0, "window too small", Style::new(), area.width);
@@ -131,14 +135,14 @@ const STRIP_W: u16 = 2;
 /// The collapsed sidebar: a thin strip that expands again when clicked.
 fn draw_sidebar_strip(frame: &mut Frame, app: &mut App, area: Rect) {
     let buf = frame.buffer_mut();
-    buf.set_style(area, Style::new().bg(BAR_BG));
-    put(buf, area.x, area.y, "\u{bb}", Style::new().bg(BAR_BG).fg(ACCENT).bold(), area.width);
+    buf.set_style(area, Style::new().bg(th().bar_bg));
+    put(buf, area.x, area.y, "\u{bb}", Style::new().bg(th().bar_bg).fg(th().accent).bold(), area.width);
     for (i, c) in "CONNECTIONS".chars().enumerate() {
         let y = area.y + 2 + i as u16;
         if y >= area.bottom() {
             break;
         }
-        put(buf, area.x, y, &c.to_string(), Style::new().bg(BAR_BG).fg(Color::DarkGray), 1);
+        put(buf, area.x, y, &c.to_string(), Style::new().bg(th().bar_bg).fg(th().dim), 1);
     }
     app.geom.sidebar_toggle = area;
 }
@@ -149,7 +153,7 @@ fn prefix_name(app: &App) -> String {
 
 fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
     let buf = frame.buffer_mut();
-    let bar = Style::new().bg(BAR_BG).fg(Color::Gray);
+    let bar = Style::new().bg(th().bar_bg).fg(th().bar_fg);
     buf.set_style(area, bar);
 
     // Right-aligned indicators.
@@ -176,11 +180,11 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
         let w = label.width() as u16;
         if limit > area.x + w {
             limit -= w;
-            put(buf, limit, area.y, &label, Style::new().bg(Color::Yellow).fg(Color::Black).bold(), w);
+            put(buf, limit, area.y, &label, Style::new().bg(th().notice).fg(th().on_accent).bold(), w);
         }
     }
 
-    let mut x = put(buf, area.x, area.y, " Alis ", bar.fg(ACCENT).bold(), area.width);
+    let mut x = put(buf, area.x, area.y, " Alis ", bar.fg(th().accent).bold(), area.width);
     for (i, tab) in app.tabs.iter().enumerate() {
         let zoom = match (tab.zoomed, tab.sync) {
             (true, true) => " [Z][SYNC]",
@@ -196,23 +200,23 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
             break;
         }
         let style = if i == app.active_tab {
-            Style::new().bg(ACCENT).fg(Color::Black).bold()
+            Style::new().bg(th().accent).fg(th().on_accent).bold()
         } else {
-            bar.fg(Color::White)
+            bar.fg(th().bar_hi)
         };
         put(buf, x, area.y, &label, style, w);
         app.geom.tabs.push((Rect::new(x, area.y, w, 1), i));
         x += w + 1;
     }
     if x + 3 <= limit {
-        put(buf, x, area.y, " + ", bar.fg(Color::Green).bold(), 3);
+        put(buf, x, area.y, " + ", bar.fg(th().ok).bold(), 3);
         app.geom.new_tab = Rect::new(x, area.y, 3, 1);
     }
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Sidebar && app.modals.is_empty();
-    let border = if focused { Style::new().fg(ACCENT).bold() } else { dim() };
+    let border = if focused { Style::new().fg(th().accent).bold() } else { dim() };
     let title = if area.width >= 20 { " Connections " } else { " Hosts " };
     let block = Block::bordered().title(title).border_style(border);
     let inner = block.inner(area);
@@ -220,29 +224,51 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     app.geom.sidebar = area;
     // Collapse button in the top border.
     let button = Rect::new(area.right().saturating_sub(4), area.y, 3, 1);
-    put(frame.buffer_mut(), button.x, button.y, " \u{ab} ", Style::new().fg(ACCENT).bold(), 3);
+    put(frame.buffer_mut(), button.x, button.y, " \u{ab} ", Style::new().fg(th().accent).bold(), 3);
     app.geom.sidebar_toggle = button;
 
+    let rows = app.rows();
     let mut list = inner;
-    if (app.sidebar.filtering || !app.sidebar.filter.is_empty()) && list.height > 1 {
-        let text = format!("/{}", app.sidebar.filter);
-        let style = if app.sidebar.filtering { Style::new().fg(Color::Yellow) } else { dim() };
-        let end = put(frame.buffer_mut(), list.x, list.y, &fit_tail(&text, list.width as usize - 1), style, list.width);
-        if app.sidebar.filtering && focused {
-            frame.set_cursor_position((end.min(list.right() - 1), list.y));
+    // The search line: always there, to be clicked or reached with "/".
+    let searching = app.sidebar.filtering || !app.sidebar.filter.is_empty();
+    if list.height > 4 || (searching && list.height > 1) {
+        let line = Rect::new(list.x, list.y, list.width, 1);
+        let buf = frame.buffer_mut();
+        if searching {
+            let style = if app.sidebar.filtering { Style::new().fg(th().notice) } else { dim() };
+            let found = rows.iter().filter(|r| !r.is_folder).count();
+            let count = format!(" {found} found");
+            let room = line.width.saturating_sub(count.width() as u16 + 1).max(4);
+            let text = fit_tail(&format!("/{}", app.sidebar.filter), room as usize - 1);
+            let end = put(buf, line.x, line.y, &text, style, room);
+            if line.width > room {
+                put(buf, line.right() - count.width() as u16, line.y, &count, dim(), count.width() as u16);
+            }
+            if app.sidebar.filtering && focused {
+                frame.set_cursor_position((end.min(line.right() - 1), line.y));
+            }
+        } else {
+            put(buf, line.x, line.y, &fit("/ search", line.width as usize), dim(), line.width);
         }
+        app.geom.sidebar_search = line;
         list.y += 1;
         list.height -= 1;
     }
+    // The quick view: what the selected row is, under the list.
+    if app.config.settings.quick_view && list.height >= QUICK_VIEW + 6 {
+        list.height -= QUICK_VIEW;
+        let view = Rect::new(area.x, list.bottom(), area.width, QUICK_VIEW);
+        draw_quick_view(frame.buffer_mut(), app, &rows, view, border);
+    }
     app.geom.sidebar_list = list;
 
-    let rows = app.rows();
+    let details = app.config.settings.list_details;
     let buf = frame.buffer_mut();
     if rows.is_empty() {
         let hint = if app.sidebar.filter.is_empty() {
             "No connections yet.\n\nPress  a  to add one,\nn  for a folder,\ni  to import a file\n(Alis export,\n~/.ssh/config,\nmRemoteNG).\n\nRight-click for\na menu."
         } else {
-            "No match."
+            "Nothing found."
         };
         for (i, line) in wrap(hint, list.width as usize).iter().enumerate() {
             if (i as u16) < list.height {
@@ -265,9 +291,9 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
         let y = list.y + (i - app.sidebar.scroll) as u16;
         let selected = i == app.sidebar.sel;
         let base = if selected && focused {
-            Style::new().bg(ACCENT).fg(Color::Black)
+            Style::new().bg(th().accent).fg(th().on_accent)
         } else if selected {
-            Style::new().bg(SEL_BG)
+            Style::new().bg(th().sel_bg)
         } else {
             Style::new()
         };
@@ -276,14 +302,14 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
         let left = |x: u16| list.right().saturating_sub(x);
         if row.is_folder {
             let arrow = if row.expanded { "▾ " } else { "▸ " };
-            x = put(buf, x, y, arrow, base.fg(if selected && focused { Color::Black } else { Color::Yellow }), left(x));
+            x = put(buf, x, y, arrow, base.fg(if selected && focused { th().on_accent } else { th().notice }), left(x));
             put(buf, x, y, &fit(&row.name, left(x) as usize), base.bold(), left(x));
         } else if row.is_preset {
-            let icon = base.fg(if selected && focused { Color::Black } else { Color::Magenta });
+            let icon = base.fg(if selected && focused { th().on_accent } else { th().special });
             x = put(buf, x, y, "\u{25a6} ", icon, left(x));
             x = put(buf, x, y, &fit(&row.name, left(x) as usize), base, left(x));
-            if left(x) > 8 {
-                let style = if selected && focused { base } else { base.fg(Color::DarkGray) };
+            if details && left(x) > 8 {
+                let style = if selected && focused { base } else { base.fg(th().dim) };
                 put(buf, x + 1, y, &fit(&row.detail, left(x + 1) as usize), style, left(x + 1));
             }
         } else {
@@ -291,15 +317,72 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
                 Some(crate::config::Node::Host(h)) => app.host_active(&h.id),
                 _ => false,
             };
-            let (dot, color) = if active { ("● ", Color::Green) } else { ("○ ", Color::DarkGray) };
+            let (dot, color) = if active { ("● ", th().ok) } else { ("○ ", th().dim) };
             let dot_style = if selected && focused && !active { base } else { base.fg(color) };
             x = put(buf, x, y, dot, dot_style, left(x));
             x = put(buf, x, y, &fit(&row.name, left(x) as usize), base, left(x));
-            if left(x) > 8 && row.detail != row.name {
-                let style = if selected && focused { base } else { base.fg(Color::DarkGray) };
+            if details && left(x) > 8 && row.detail != row.name {
+                let style = if selected && focused { base } else { base.fg(th().dim) };
                 put(buf, x + 1, y, &fit(&row.detail, left(x + 1) as usize), style, left(x + 1));
             }
         }
+    }
+}
+
+/// Height of the quick view: a dividing line and seven lines of details.
+const QUICK_VIEW: u16 = 8;
+
+/// The details of the selected row, at the bottom of the connection list.
+/// `area` spans the sidebar's borders; its first line divides it from the list.
+fn draw_quick_view(buf: &mut Buffer, app: &App, rows: &[crate::config::Row], area: Rect, border: Style) {
+    use crate::config::{Auth, Backend, Node};
+    let rule = format!("\u{251c}{}\u{2524}", "\u{2500}".repeat(area.width.saturating_sub(2) as usize));
+    put(buf, area.x, area.y, &rule, border, area.width);
+    put(buf, area.x + 2, area.y, &fit(" Quick view ", area.width.saturating_sub(4) as usize), border, area.width.saturating_sub(4));
+
+    let node = rows.get(app.sidebar.sel).and_then(|row| app.config.node(&row.path));
+    let lines: Vec<(&str, String)> = match node {
+        None => vec![("", "nothing selected".to_string())],
+        Some(Node::Host(h)) => {
+            let stored = if h.has_secret { ", stored in the vault" } else { "" };
+            let auth = match h.auth {
+                Auth::Password => format!("password{stored}"),
+                Auth::Key if h.key_path.trim().is_empty() => format!("key file{stored}"),
+                Auth::Key => format!("key {}{stored}", h.key_path.trim()),
+                Auth::Agent => "ssh-agent".to_string(),
+            };
+            let user = if h.user.is_empty() { format!("{} (yours)", h.effective_user()) } else { h.user.clone() };
+            let client = if h.backend == Backend::System { "system ssh" } else { "built-in" };
+            vec![
+                ("Name", h.name.clone()),
+                ("Host", h.host.clone()),
+                ("Port", h.port.to_string()),
+                ("User", user),
+                ("Auth", auth),
+                ("Via", client.to_string()),
+                ("Note", h.description.clone()),
+            ]
+        }
+        Some(Node::Folder(f)) => {
+            let path = &rows[app.sidebar.sel].path;
+            vec![
+                ("Name", f.name.clone()),
+                ("Type", "folder".to_string()),
+                ("Holds", format!("{} connection(s)", app.config.hosts_under(path).len())),
+            ]
+        }
+        Some(Node::Preset(p)) => vec![
+            ("Name", p.name.clone()),
+            ("Type", "layout preset".to_string()),
+            ("Panes", p.layout.pane_count().to_string()),
+        ],
+    };
+    let (x, width) = (area.x + 1, area.width.saturating_sub(2));
+    for (i, (label, value)) in lines.iter().enumerate().take(usize::from(area.height) - 1) {
+        let y = area.y + 1 + i as u16;
+        let value_x = put(buf, x, y, &format!("{label:<6}"), dim(), width);
+        let room = (x + width).saturating_sub(value_x);
+        put(buf, value_x, y, &fit(value, room as usize), Style::new(), room);
     }
 }
 
@@ -326,7 +409,7 @@ fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(block, area);
     let p = prefix_name(app);
     let lines = [
-        ("Alis", Style::new().fg(ACCENT).bold()),
+        ("Alis", Style::new().fg(th().accent).bold()),
         ("terminal connection manager", dim()),
         ("", Style::new()),
         ("Pick a connection on the left and press Enter (or double-click).", Style::new()),
@@ -360,15 +443,15 @@ fn draw_pane(frame: &mut Frame, app: &mut App, id: PaneId, rect: Rect, tab_focus
     let synced = app.synced(id);
     let passthrough = matches!(app.panes.get(&id), Some(PaneKind::Term(s)) if s.passthrough);
     let border = if passthrough && tab_focus && app.focus == Focus::Pane {
-        Style::new().fg(Color::Magenta).bold()
+        Style::new().fg(th().special).bold()
     } else if synced && tab_focus && app.focus == Focus::Pane {
-        Style::new().fg(Color::LightRed).bold()
+        Style::new().fg(th().error).bold()
     } else if synced {
-        Style::new().fg(Color::Red)
+        Style::new().fg(th().error)
     } else if tab_focus && app.focus == Focus::Pane {
-        Style::new().fg(ACCENT).bold()
+        Style::new().fg(th().accent).bold()
     } else if tab_focus {
-        Style::new().fg(Color::Gray)
+        Style::new().fg(th().soft)
     } else {
         dim()
     };
@@ -413,9 +496,35 @@ fn draw_pane(frame: &mut Frame, app: &mut App, id: PaneId, rect: Rect, tab_focus
     match app.panes.get_mut(&id) {
         Some(PaneKind::Term(s)) => {
             s.resize(inner.height, inner.width);
+            s.search_refresh();
             render_term(s, inner, frame.buffer_mut());
             let screen = s.parser.screen();
-            if focused && s.is_alive() && !screen.hide_cursor() && screen.scrollback() == 0 {
+            if let Some(search) = &s.search {
+                // The search bar, in the pane's bottom border.
+                let (y, right) = (rect.bottom() - 1, rect.right().saturating_sub(2));
+                let left = |x: u16| right.saturating_sub(x);
+                let buf = frame.buffer_mut();
+                let x = put(buf, rect.x + 2, y, " Search: ", Style::new().fg(th().notice).bold(), left(rect.x + 2));
+                let room = left(x).saturating_sub(14) as usize;
+                let x = put(buf, x, y, &fit_tail(&search.query, room.max(4)), Style::new().fg(th().fg), left(x));
+                let cursor = x;
+                put(buf, x, y, " ", Style::new(), left(x));
+                let count = match (search.at, search.hits.len()) {
+                    _ if search.query.is_empty() => " type what to find ".to_string(),
+                    (_, 0) => " not found ".to_string(),
+                    (Some(at), n) => format!(" {}/{n} ", at + 1),
+                    (None, n) => format!(" {n} found "),
+                };
+                let style = if search.hits.is_empty() && !search.query.is_empty() {
+                    Style::new().fg(th().error).bold()
+                } else {
+                    dim()
+                };
+                put(buf, x + 1, y, &count, style, left(x + 1));
+                if focused && cursor < right {
+                    frame.set_cursor_position((cursor, y));
+                }
+            } else if focused && s.is_alive() && !screen.hide_cursor() && screen.scrollback() == 0 {
                 let (row, col) = screen.cursor_position();
                 if row < inner.height && col < inner.width {
                     frame.set_cursor_position((inner.x + col, inner.y + row));
@@ -427,27 +536,44 @@ fn draw_pane(frame: &mut Frame, app: &mut App, id: PaneId, rect: Rect, tab_focus
     }
 }
 
-fn term_color(c: vt100::Color) -> Color {
-    match c {
-        vt100::Color::Default => Color::Reset,
-        vt100::Color::Idx(i) => Color::Indexed(i),
-        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+/// A colour of a program in a pane; `default` is the theme's text or
+/// background, for cells that do not name one.
+fn term_color(c: vt100::Color, default: Color, theme: &Theme) -> Color {
+    match (c, theme.ansi) {
+        (vt100::Color::Default, _) => default,
+        (vt100::Color::Idx(i), Some(ansi)) if i < 16 => ansi[usize::from(i)],
+        (vt100::Color::Idx(i), _) => Color::Indexed(i),
+        (vt100::Color::Rgb(r, g, b), _) => Color::Rgb(r, g, b),
     }
 }
 
 fn render_term(s: &Session, area: Rect, buf: &mut Buffer) {
+    let theme = th();
     let screen = s.parser.screen();
+    // What the search found, as far as it is on screen: (row, from, to, current).
+    let found: Vec<(u16, u16, u16, bool)> = match &s.search {
+        None => Vec::new(),
+        Some(search) => {
+            let top = search.history.saturating_sub(screen.scrollback());
+            let shown = top..top + usize::from(area.height);
+            let hits = search.hits.iter().enumerate().filter(|(_, hit)| shown.contains(&hit.line));
+            hits.map(|(i, hit)| ((hit.line - top) as u16, hit.col, hit.end, search.at == Some(i))).collect()
+        }
+    };
     for row in 0..area.height {
         for col in 0..area.width {
             let Some(target) = buf.cell_mut(Position::new(area.x + col, area.y + row)) else {
                 continue;
             };
             target.reset();
+            target.set_style(Style::new().fg(theme.fg).bg(theme.bg));
             let Some(cell) = screen.cell(row, col) else { continue };
             if cell.is_wide_continuation() {
                 continue;
             }
-            let mut style = Style::new().fg(term_color(cell.fgcolor())).bg(term_color(cell.bgcolor()));
+            let fg = term_color(cell.fgcolor(), theme.fg, &theme);
+            let bg = term_color(cell.bgcolor(), theme.bg, &theme);
+            let mut style = Style::new().fg(fg).bg(bg);
             let mut mods = Modifier::empty();
             if cell.bold() {
                 mods |= Modifier::BOLD;
@@ -466,6 +592,14 @@ fn render_term(s: &Session, area: Rect, buf: &mut Buffer) {
                 mods |= Modifier::REVERSED;
             }
             style = style.add_modifier(mods);
+            if let Some(hit) = found.iter().find(|hit| hit.0 == row && (hit.1..hit.2).contains(&col)) {
+                // The current hit in the accent colour, the others like keys.
+                let bg = if hit.3 { theme.accent } else { theme.key };
+                style = Style::new().fg(theme.on_accent).bg(bg);
+                if hit.3 {
+                    style = style.bold();
+                }
+            }
             if cell.has_contents() {
                 target.set_symbol(cell.contents());
             }
@@ -534,9 +668,9 @@ fn draw_files(frame: &mut Frame, b: &mut Browser, geom: &mut Geom, id: PaneId, a
             p.files,
             p.name
         );
-        put(buf, area.x, y, &fit(&text, area.width as usize), Style::new().fg(Color::Green), area.width);
+        put(buf, area.x, y, &fit(&text, area.width as usize), Style::new().fg(th().ok), area.width);
     } else {
-        let style = if b.is_error { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Gray) };
+        let style = if b.is_error { Style::new().fg(th().error) } else { Style::new().fg(th().soft) };
         put(buf, area.x, y, &fit(&b.message, area.width as usize), style, area.width);
     }
     // The keys only stand out where they would be taken: in the focused pane.
@@ -572,9 +706,9 @@ fn draw_panel(
     active: bool,
 ) -> (Rect, Vec<(SortKey, Rect)>) {
     let border = if focused {
-        Style::new().fg(ACCENT)
+        Style::new().fg(th().accent)
     } else if active {
-        Style::new().fg(Color::Gray)
+        Style::new().fg(th().soft)
     } else {
         dim()
     };
@@ -590,7 +724,7 @@ fn draw_panel(
     }
     let footer = fit(&footer, area.width.saturating_sub(2) as usize);
     if !footer.is_empty() {
-        let style = if panel.filtering { Style::new().fg(Color::Yellow).bold() } else { Style::new().fg(Color::Yellow) };
+        let style = if panel.filtering { Style::new().fg(th().notice).bold() } else { Style::new().fg(th().notice) };
         block = block.title_bottom(Line::styled(footer, style));
     }
     let inner = block.inner(area);
@@ -616,7 +750,7 @@ fn draw_panel(
         let descending = (key != SortKey::Name) != panel.reverse;
         let arrow = if !current { "" } else if descending { " \u{25be}" } else { " \u{25b4}" };
         let text = format!("{label}{arrow}");
-        let style = if current { Style::new().fg(ACCENT).bold() } else { dim() };
+        let style = if current { Style::new().fg(th().accent).bold() } else { dim() };
         let x = if right_aligned { rect.right().saturating_sub(text.width() as u16).max(rect.x) } else { rect.x };
         put(buf, x, rect.y, &text, style, rect.right().saturating_sub(x));
         headers.push((key, rect));
@@ -641,14 +775,14 @@ fn draw_panel(
     for (i, e) in panel.entries.iter().enumerate().skip(panel.scroll).take(height) {
         let y = list.y + (i - panel.scroll) as u16;
         let selected = i == panel.sel;
-        let mut style = if e.is_dir { Style::new().fg(Color::Blue).bold() } else { Style::new() };
+        let mut style = if e.is_dir { Style::new().fg(th().dir).bold() } else { Style::new() };
         if e.is_link {
-            style = style.fg(Color::Magenta);
+            style = style.fg(th().special);
         }
         if selected && focused {
-            style = Style::new().bg(ACCENT).fg(Color::Black);
+            style = Style::new().bg(th().accent).fg(th().on_accent);
         } else if selected {
-            style = style.bg(SEL_BG);
+            style = style.bg(th().sel_bg);
         }
         buf.set_style(Rect::new(list.x, y, list.width, 1), style);
         let name = if e.is_dir && e.name != ".." { format!("{}/", e.name) } else { e.name.clone() };
@@ -660,7 +794,7 @@ fn draw_panel(
                 meta.push(' ');
                 meta.push_str(&e.mtime.map(format_time).unwrap_or_default());
             }
-            let meta_style = if selected && focused { style } else { style.fg(Color::DarkGray).remove_modifier(Modifier::BOLD) };
+            let meta_style = if selected && focused { style } else { style.fg(th().dim).remove_modifier(Modifier::BOLD) };
             put(buf, list.right() - meta_w, y, &meta, meta_style, meta_w);
         }
     }
@@ -669,7 +803,7 @@ fn draw_panel(
 
 /// What can follow the prefix key, as (key, what it does), in the order the
 /// status bar lists them while the prefix is armed.
-const PREFIX_KEYS: [(&str, &str); 20] = [
+const PREFIX_KEYS: [(&str, &str); 23] = [
     ("|", "split right"),
     ("-", "split down"),
     ("arrows", "focus"),
@@ -683,26 +817,31 @@ const PREFIX_KEYS: [(&str, &str); 20] = [
     ("n/p/1-9", "tabs"),
     ("f", "sftp"),
     ("g", "scp"),
+    ("e", "programs"),
+    ("F3", "search"),
     ("r", "reconnect"),
     ("m", "mouse"),
     ("t", "sidebar"),
     ("b", "collapse"),
     (",", "settings"),
+    ("T", "themes"),
     ("?", "help"),
     ("q", "quit"),
 ];
 
 /// The keys of the sidebar, as the status bar lists them while it has the focus.
-const SIDEBAR_KEYS: [(&str, &str); 14] = [
+const SIDEBAR_KEYS: [(&str, &str); 16] = [
     ("Enter", "connect"),
     ("v/s", "split"),
     ("g", "grid"),
     ("f", "sftp"),
+    ("o", "programs"),
+    ("p", "password"),
     ("a", "add"),
     ("n", "folder"),
     ("e", "edit"),
     ("d", "delete"),
-    ("/", "filter"),
+    ("/", "search"),
     ("i", "import"),
     ("x", "export"),
     ("b", "collapse"),
@@ -725,7 +864,7 @@ const IDLE_KEYS: [(&str, &str); 8] = [
 
 /// How a key looks in a row of hints.
 fn hint_key(base: Style) -> Style {
-    base.fg(Color::Yellow).bold()
+    base.fg(th().key).bold()
 }
 
 /// Key hints in a row up to column `right`, the keys picked out in the `key`
@@ -758,7 +897,7 @@ fn put_hints(buf: &mut Buffer, mut x: u16, y: u16, hints: &[(&str, &str)], key: 
 
 fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
     let buf = frame.buffer_mut();
-    let bar = Style::new().bg(BAR_BG).fg(Color::Gray);
+    let bar = Style::new().bg(th().bar_bg).fg(th().bar_fg);
     buf.set_style(area, bar);
     if app.status.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
         app.status = None;
@@ -769,13 +908,13 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     if let Some((text, _)) = &app.status {
-        put(buf, area.x + 1, area.y, &fit(text, area.width as usize - 2), bar.fg(Color::Yellow), area.width - 1);
+        put(buf, area.x + 1, area.y, &fit(text, area.width as usize - 2), bar.fg(th().notice), area.width - 1);
         return;
     }
     let p = prefix_name(app);
     if app.focus == Focus::Sidebar {
         let hints: Vec<(&str, &str)> = if app.sidebar.filtering {
-            vec![("", "type to filter"), ("Enter", "keep"), ("Esc", "clear")]
+            vec![("", "type to search"), ("Enter", "open"), ("Tab", "keep"), ("Esc", "clear")]
         } else {
             let more = [(p.as_str(), "prefix"), ("right-click", "menu")];
             SIDEBAR_KEYS.iter().chain(&more).copied().collect()
@@ -789,7 +928,17 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
         focused.is_some_and(|id| matches!(app.panes.get(&id), Some(PaneKind::Term(s)) if s.passthrough));
     let fkey = format!("F{fkey}");
     let (said, sync_off, help);
-    let hints: Vec<(&str, &str)> = if passthrough {
+    let searching =
+        focused.is_some_and(|id| matches!(app.panes.get(&id), Some(PaneKind::Term(s)) if s.search.is_some()));
+    let hints: Vec<(&str, &str)> = if searching {
+        vec![
+            ("", "type to search this pane"),
+            ("Enter/\u{2191}", "older"),
+            ("\u{2193}", "newer"),
+            ("PgUp/PgDn", "scroll"),
+            ("Esc", "close"),
+        ]
+    } else if passthrough {
         said = format!("PASS-THROUGH: every key goes to this pane, {p} included (tmux, screen ...)");
         vec![("", &said), (&fkey, "returns the keys to Alis")]
     } else if focused.is_some_and(|id| app.synced(id)) {
@@ -824,9 +973,9 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 fn modal_block(frame: &mut Frame, rect: Rect, title: &str) -> Rect {
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Yellow))
+        .border_style(Style::new().fg(th().notice))
         .title(format!(" {} ", fit(title, rect.width.saturating_sub(4) as usize)))
-        .style(Style::new().bg(Color::Indexed(234)));
+        .style(Style::new().bg(th().modal_bg));
     let inner = block.inner(rect);
     block.render(rect, frame.buffer_mut());
     Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height)
@@ -835,9 +984,16 @@ fn modal_block(frame: &mut Frame, rect: Rect, title: &str) -> Rect {
 fn draw_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     let prefix = prefix_name(app);
     let fkey = format!("F{}", app.config.settings.passthrough_fkey());
+    // (A colour set under "colors" in config.json wins over any theme's.)
+    let overridden = |part: &str| app.config.settings.colors.keys().any(|k| k.trim().eq_ignore_ascii_case(part));
+    let overridden = match app.modals.last() {
+        Some(Modal::Theme(editor)) => overridden(&crate::theme::part_name(editor.sel)),
+        _ => false,
+    };
     let App { modals, geom, help_scroll, .. } = app;
-    match modals.last() {
+    match modals.last_mut() {
         None => {}
+        Some(Modal::Theme(editor)) => draw_theme_editor(frame, geom, area, editor, overridden),
         Some(Modal::Help) => draw_help(frame, geom, area, &prefix, &fkey, help_scroll),
         Some(Modal::Menu(m)) => draw_menu(frame, geom, area, m),
         Some(Modal::Confirm(c)) => draw_confirm(frame, geom, area, c),
@@ -851,9 +1007,9 @@ fn draw_buttons(buf: &mut Buffer, geom: &mut Geom, inner: Rect, y: u16, labels: 
     for (i, label) in labels.iter().enumerate() {
         let w = label.width() as u16;
         let style = if sel == Some(i) {
-            Style::new().bg(ACCENT).fg(Color::Black).bold()
+            Style::new().bg(th().accent).fg(th().on_accent).bold()
         } else {
-            Style::new().bg(SEL_BG).fg(Color::White)
+            Style::new().bg(th().sel_bg).fg(th().sel_fg)
         };
         put(buf, x, y, label, style, inner.right().saturating_sub(x));
         geom.buttons.push((Rect::new(x, y, w, 1), i));
@@ -863,7 +1019,7 @@ fn draw_buttons(buf: &mut Buffer, geom: &mut Geom, inner: Rect, y: u16, labels: 
 
 fn draw_menu(frame: &mut Frame, geom: &mut Geom, area: Rect, menu: &Menu) {
     let widest = menu.items.iter().map(|(label, _)| label.width()).max().unwrap_or(0);
-    let w = (widest.max(menu.title.width()) as u16 + 4).min(area.width);
+    let w = (widest.max(menu.title.width()).max(menu.hint.width()) as u16 + 4).min(area.width);
     let h = (menu.items.len() as u16 + 2).min(area.height);
     // Open at the click, shifted so that it stays on screen.
     let x = menu.at.0.min(area.right().saturating_sub(w));
@@ -871,9 +1027,9 @@ fn draw_menu(frame: &mut Frame, geom: &mut Geom, area: Rect, menu: &Menu) {
     let rect = Rect::new(x, y, w, h);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Yellow))
+        .border_style(Style::new().fg(th().notice))
         .title(format!(" {} ", fit(&menu.title, w.saturating_sub(4) as usize)))
-        .style(Style::new().bg(Color::Indexed(234)));
+        .style(Style::new().bg(th().modal_bg));
     let inner = block.inner(rect);
     block.render(rect, frame.buffer_mut());
     geom.modal = rect;
@@ -883,10 +1039,186 @@ fn draw_menu(frame: &mut Frame, geom: &mut Geom, area: Rect, menu: &Menu) {
         if row.y >= inner.bottom() {
             break;
         }
-        let style = if i == menu.sel { Style::new().bg(ACCENT).fg(Color::Black) } else { Style::new() };
+        let style = if i == menu.sel { Style::new().bg(th().accent).fg(th().on_accent) } else { Style::new() };
         buf.set_style(row, style);
         put(buf, row.x + 1, row.y, &fit(label, row.width.saturating_sub(1) as usize), style, row.width.saturating_sub(1));
         geom.menu_items.push((row, i));
+    }
+    if !menu.hint.is_empty() && rect.width > 4 {
+        let hint = format!(" {} ", fit(menu.hint, rect.width as usize - 4));
+        put(buf, rect.x + 1, rect.bottom() - 1, &hint, dim(), rect.width - 2);
+    }
+}
+
+/// The theme editor: the parts of the theme with their colours, a strip that
+/// shows them in use, and the keys. It keeps to the right, so that the
+/// connection list and the bars - drawn in the edited colours, like the
+/// whole screen - stay in view.
+fn draw_theme_editor(frame: &mut Frame, geom: &mut Geom, area: Rect, editor: &mut ThemeEditor, overridden: bool) {
+    use crate::app::EditorInput;
+    use crate::theme::{PART_COUNT, PARTS, part_label, part_name, show};
+    // Around the list: name, gap; gap, 4 lines of sample, gap, message, 2 of keys.
+    const ABOVE: u16 = 2;
+    const BELOW: u16 = 9;
+    let width = 72.min(area.width.saturating_sub(2)).max(10);
+    let height = (PART_COUNT as u16 + ABOVE + BELOW + 2).min(area.height.saturating_sub(2)).max(3);
+    let rect = Rect::new(area.right().saturating_sub(width + 1), area.y + (area.height - height) / 2, width, height);
+    let title = if editor.original.is_some() { "Edit theme" } else { "New theme" };
+    let inner = modal_block(frame, rect, title);
+    geom.modal = rect;
+    let theme = th();
+    let right = inner.right();
+    let left = |x: u16| right.saturating_sub(x);
+    let mut cursor = None;
+    let buf = frame.buffer_mut();
+    if inner.height < ABOVE + BELOW + 1 || inner.width < 30 {
+        put(buf, inner.x, inner.y, "The window is too small for the theme editor.", dim(), inner.width);
+        return;
+    }
+
+    // The name, and where the theme comes from.
+    let x = put(buf, inner.x, inner.y, "Name  ", dim(), inner.width);
+    let x = match &editor.input {
+        Some((EditorInput::Name, text)) => {
+            let field = Style::new().bg(theme.field_bg);
+            let end = put(buf, x, inner.y, &fit_tail(text, 30), field, left(x));
+            cursor = Some((end, inner.y));
+            put(buf, end, inner.y, " ", field, left(end)) + 1
+        }
+        _ => put(buf, x, inner.y, &fit(&editor.name, 30), Style::new().bold(), left(x)) + 2,
+    };
+    let from = match (editor.changed(), editor.original.is_some()) {
+        (true, _) => format!("changed \u{b7} started from {}", editor.base),
+        (false, true) => format!("started from {}", editor.base),
+        (false, false) => format!("a copy of {}", editor.before_name()),
+    };
+    put(buf, x, inner.y, &fit(&from, left(x) as usize), dim(), left(x));
+
+    // The parts.
+    let list = Rect::new(inner.x, inner.y + ABOVE, inner.width, inner.height - ABOVE - BELOW);
+    let rows = usize::from(list.height);
+    editor.sel = editor.sel.min(PART_COUNT - 1);
+    if editor.sel < editor.scroll {
+        editor.scroll = editor.sel;
+    } else if editor.sel >= editor.scroll + rows {
+        editor.scroll = editor.sel + 1 - rows;
+    }
+    editor.scroll = editor.scroll.min(PART_COUNT.saturating_sub(rows));
+    for (row, part) in (editor.scroll..PART_COUNT).take(rows).enumerate() {
+        let line = Rect::new(list.x, list.y + row as u16, list.width, 1);
+        let selected = part == editor.sel;
+        let base = if selected { Style::new().bg(theme.accent).fg(theme.on_accent) } else { Style::new() };
+        let faint = if selected { base } else { dim() };
+        buf.set_style(line, base);
+        let x = put(buf, line.x + 1, line.y, &format!("{:<10}", part_name(part)), base, left(line.x + 1));
+        // (The value column is 16 wide, the swatch before it 3.)
+        let value_x = right.saturating_sub(17);
+        put(buf, x, line.y, &fit(&part_label(part), value_x.saturating_sub(x + 4) as usize), faint, left(x));
+        let color = editor.theme.color(part);
+        match color {
+            // The terminal's own: there is nothing to show but that.
+            None | Some(Color::Reset) => put(buf, value_x - 3, line.y, "\u{b7}\u{b7}", faint, 2),
+            Some(color) => put(buf, value_x - 3, line.y, "  ", Style::new().bg(color), 2),
+        };
+        match &editor.input {
+            Some((EditorInput::Color, text)) if selected => {
+                let field = Style::new().bg(theme.field_bg).fg(theme.fg);
+                put(buf, value_x, line.y, &" ".repeat(16), field, left(value_x));
+                let end = put(buf, value_x, line.y, &fit_tail(text, 15), field, left(value_x));
+                cursor = Some((end, line.y));
+            }
+            _ => {
+                let value = match color {
+                    None => "terminal's".to_string(),
+                    Some(Color::Reset) => "terminal's own".to_string(),
+                    Some(color) => show(color),
+                };
+                put(buf, value_x, line.y, &fit(&value, 16), base, left(value_x));
+            }
+        }
+        geom.theme_rows.push((line, part));
+    }
+    // More above or below what is shown.
+    if editor.scroll > 0 {
+        put(buf, right - 1, list.y, "\u{2191}", dim(), 1);
+    }
+    if editor.scroll + rows < PART_COUNT {
+        put(buf, right - 1, list.bottom() - 1, "\u{2193}", dim(), 1);
+    }
+
+    // The colours in use.
+    let y = list.bottom() + 1;
+    let bar = Style::new().bg(theme.bar_bg).fg(theme.bar_fg);
+    buf.set_style(Rect::new(inner.x, y, inner.width, 1), bar);
+    let x = put(buf, inner.x, y, " Alis ", bar.fg(theme.accent).bold(), inner.width);
+    let x = put(buf, x, y, " 1:web1 ", bar.fg(theme.bar_hi), left(x));
+    let x = put(buf, x, y, " 2:db1 ", Style::new().bg(theme.accent).fg(theme.on_accent).bold(), left(x));
+    let x = put(buf, x, y, " + ", bar.fg(theme.ok).bold(), left(x));
+    put(buf, x, y, "  vault: open \u{2502} mouse: on", bar, left(x));
+
+    let plain = Style::new().bg(theme.bg).fg(theme.fg);
+    buf.set_style(Rect::new(inner.x, y + 1, inner.width, 2), plain);
+    let x = put(buf, inner.x, y + 1, " \u{25cb} web1 ", plain, inner.width);
+    let x = put(buf, x, y + 1, "deploy@10.0.0.5 ", plain.fg(theme.dim), left(x));
+    let x = put(buf, x, y + 1, " \u{25cf} db1 selected ", Style::new().bg(theme.sel_bg).fg(theme.sel_fg), left(x));
+    let x = put(buf, x + 1, y + 1, "\u{250c} border \u{2510}", plain.fg(theme.accent).bold(), left(x + 1));
+    put(buf, x + 1, y + 1, "soft text", plain.fg(theme.soft), left(x + 1));
+    let mut x = inner.x + 1;
+    let words = [
+        ("ok", theme.ok),
+        ("error", theme.error),
+        ("notice", theme.notice),
+        ("special", theme.special),
+        ("dir/", theme.dir),
+    ];
+    for (word, color) in words {
+        x = put(buf, x, y + 2, word, plain.fg(color), left(x)) + 1;
+    }
+    x = put(buf, x, y + 2, " field ", Style::new().bg(theme.field_bg).fg(theme.fg), left(x)) + 1;
+    put_hints(buf, x, y + 2, &[("Enter", "connect"), ("f", "sftp")], hint_key(plain), plain.fg(theme.soft), right);
+    // What programs in the panes print: text, then their sixteen colours.
+    let x = put(buf, inner.x, y + 3, " in panes: ", plain.fg(theme.dim), inner.width);
+    buf.set_style(Rect::new(inner.x, y + 3, inner.width, 1), Style::new().bg(theme.bg));
+    let mut x = put(buf, x, y + 3, "text ", plain, left(x));
+    for i in 0..16u8 {
+        let color = term_color(vt100::Color::Idx(i), theme.fg, &theme);
+        x = put(buf, x, y + 3, "\u{2588}\u{2588}", Style::new().fg(color).bg(theme.bg), left(x));
+        if i == 7 {
+            x += 1;
+        }
+    }
+
+    // What went wrong, or what to know about the selected part.
+    let y = inner.bottom() - 3;
+    if !editor.error.is_empty() {
+        let message = fit(&editor.error, inner.width as usize);
+        put(buf, inner.x, y, &message, Style::new().fg(theme.error).bold(), inner.width);
+    } else if overridden {
+        let message = format!("{}: \"colors\" in config.json sets this one, and wins", part_name(editor.sel));
+        put(buf, inner.x, y, &fit(&message, inner.width as usize), Style::new().fg(theme.notice), inner.width);
+    } else if editor.sel >= PARTS.len() && editor.theme.ansi.is_none() {
+        let message = "The panes use the terminal's sixteen colours. Change one, or press a, for own ones.";
+        put(buf, inner.x, y, &fit(message, inner.width as usize), dim(), inner.width);
+    }
+    let text = Style::new().fg(theme.soft);
+    let keys: [&[(&str, &str)]; 2] = match editor.input {
+        Some(_) => [&[("Enter", "apply"), ("Esc", "leave as it was"), ("Ctrl+U", "clear")], &[]],
+        None => [
+            &[("Enter", "type a colour"), ("r/g/b", "more"), ("R/G/B", "less"), ("c/v", "copy / paste")],
+            &[
+                ("t", "terminal's"),
+                ("d", "reset"),
+                ("a", "pane colours"),
+                ("n", "name"),
+                ("s", "save"),
+                ("Esc", "cancel"),
+            ],
+        ],
+    };
+    put_hints(buf, inner.x, y + 1, keys[0], hint_key(Style::new()), text, right);
+    put_hints(buf, inner.x, y + 2, keys[1], hint_key(Style::new()), text, right);
+    if let Some(at) = cursor {
+        frame.set_cursor_position(at);
     }
 }
 
@@ -938,9 +1270,9 @@ fn draw_form(frame: &mut Frame, geom: &mut Geom, area: Rect, f: &Form) {
             break;
         }
         let focused = i == f.focus;
-        let label_style = if focused { Style::new().fg(ACCENT).bold() } else { Style::new().fg(Color::Gray) };
+        let label_style = if focused { Style::new().fg(th().accent).bold() } else { Style::new().fg(th().soft) };
         put(frame.buffer_mut(), inner.x, y, field.label, label_style, label_w);
-        let box_style = if focused { Style::new().bg(SEL_BG).fg(Color::White) } else { Style::new().bg(Color::Indexed(235)) };
+        let box_style = if focused { Style::new().bg(th().sel_bg).fg(th().sel_fg) } else { Style::new().bg(th().field_bg) };
         let row = Rect::new(value_x, y, value_w, 1);
         frame.buffer_mut().set_style(row, box_style);
         geom.fields.push((Rect::new(inner.x, y, inner.width, 1), i));
@@ -965,7 +1297,7 @@ fn draw_form(frame: &mut Frame, geom: &mut Geom, area: Rect, f: &Form) {
         y += 1;
     }
     if !f.error.is_empty() && y < inner.bottom() {
-        put(frame.buffer_mut(), inner.x, y, &fit(&f.error, inner.width as usize), Style::new().fg(Color::Red).bold(), inner.width);
+        put(frame.buffer_mut(), inner.x, y, &fit(&f.error, inner.width as usize), Style::new().fg(th().error).bold(), inner.width);
     }
     let labels = [" OK (Enter) ".to_string(), " Cancel (Esc) ".to_string()];
     draw_buttons(frame.buffer_mut(), geom, inner, inner.bottom().saturating_sub(1), &labels, None);
@@ -982,15 +1314,18 @@ fn draw_help(frame: &mut Frame, geom: &mut Geom, area: Rect, p: &str, k: &str, s
          \x20            `Ctrl+arrows`        resize          `z`  zoom / unzoom\n\
          \x20            `x`  close pane      `r`  reconnect a closed pane\n\
          \x20            `S`  synchronize: type into ALL terminal panes of the tab\n\
+         \x20            `F3` / `/`  search the pane's text, scrollback included\n\
          Tabs         `c`  new local-shell tab    `n` / `p`  next / previous\n\
          \x20            `1-9`  go to tab            `X`  close tab\n\
          \x20            `W`  save this tab's layout as a preset (shown in the sidebar)\n\
          Files        `f`  SFTP browser for this pane's host, opened in the directory\n\
          \x20               the shell is in (when the shell reports it)\n\
          \x20            `g`  scp through the system binary\n\
+         \x20            `e`  external programs, for this pane's host\n\
          Scrollback   `PgUp` / `[`  page up   (also `Shift+PgUp/PgDn`, mouse wheel)\n\
          Other        `t` / `Tab`  sidebar \u{21c4} pane    `b`  collapse / expand sidebar\n\
          \x20            `m`  mouse mode on/off      `,`  settings\n\
+         \x20            `T`  colour themes: choose one, or make your own in the editor\n\
          \x20            `y`  clipboard: built-in / terminal only (OSC 52)\n\
          \x20               terminal only needs a terminal that accepts OSC 52;\n\
          \x20               mintty / wsltty: AllowSetSelection=yes in its config\n\
@@ -1005,7 +1340,9 @@ fn draw_help(frame: &mut Frame, geom: &mut Geom, area: Rect, p: &str, k: &str, s
          \x20            `f`  SFTP browser   `F`  SFTP in split   `t`  scp   `l`  local shell\n\
          \x20            `g`  folder: all its hosts in one tiled tab   host: 2x2 grid\n\
          \x20            `a`  add   `n`  new folder   `e`  edit / move   `d`  delete\n\
-         \x20            `J` / `K`  reorder   `/`  filter   `\u{2190}/\u{2192}` fold   `<` / `>`  fold all\n\
+         \x20            `J` / `K`  reorder   `/`  search   `\u{2190}/\u{2192}` fold   `<` / `>`  fold all\n\
+         \x20            `o`  open with an external program   `p`  show the stored password\n\
+         \x20            `D`  addresses in the list on / off   `I`  quick view on / off\n\
          \x20            `i`  import   `x`  export   (share with other Alis users)\n\
          \x20               import also reads ~/.ssh/config and mRemoteNG's confCons.xml\n\
          \x20            `b`  collapse the sidebar (or click \u{ab} / the strip)\n\
@@ -1047,12 +1384,12 @@ fn draw_help(frame: &mut Frame, geom: &mut Geom, area: Rect, p: &str, k: &str, s
             let cut = if part.is_char_boundary(cut) { cut } else { 0 };
             let (name, rest) = part.split_at(cut);
             head = 0;
-            x = put(buf, x, y, name, Style::new().fg(ACCENT).bold(), left(x));
+            x = put(buf, x, y, name, Style::new().fg(th().accent).bold(), left(x));
             x = put(buf, x, y, rest, Style::new(), left(x));
         }
     }
     if *scroll + (inner.height as usize) < lines.len() {
         let more = " \u{2193} more ";
-        put(buf, rect.right().saturating_sub(more.width() as u16 + 2), rect.bottom() - 1, more, Style::new().fg(Color::Yellow), more.width() as u16);
+        put(buf, rect.right().saturating_sub(more.width() as u16 + 2), rect.bottom() - 1, more, Style::new().fg(th().notice), more.width() as u16);
     }
 }

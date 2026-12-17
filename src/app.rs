@@ -1,13 +1,15 @@
 //! Application state and input handling.
 
 use crate::config::{
-    self, Auth, Backend, Config, ExportFile, Folder, Host, Node as CfgNode, Preset, PresetNode, Row,
+    self, Auth, Backend, Config, ExportFile, Folder, Host, Node as CfgNode, Preset, PresetNode, Row, Tool,
+    ToolPlace,
 };
 use crate::event::{AppEvent, Events, PromptKind, PromptReq};
 use crate::keys;
 use crate::layout::{self, Dir, Divider, Node, PaneId, Side};
-use crate::session::{self, Selection, Session, Status, Target};
+use crate::session::{self, Found, Program, Selection, Session, Status, Target};
 use crate::sftp::{Browser, SortKey, Which};
+use crate::theme::{self, Theme};
 use crate::vault::{self, Secret, Vault};
 use anyhow::{Context, anyhow, bail};
 use ratatui::crossterm::event::{
@@ -179,6 +181,10 @@ pub enum Deferred {
     VaultPassword,
     /// What to open once the vault question at startup is answered.
     Startup(String),
+    /// Show the stored password of this connection (host id).
+    Reveal(String),
+    /// Start external program number `index` for a connection.
+    Tool { index: usize, host: Option<Host> },
     Nothing,
 }
 
@@ -198,6 +204,8 @@ pub enum FormKind {
     Mkdir { pane: PaneId },
     Goto { pane: PaneId, which: Which },
     Rename { pane: PaneId, from: String },
+    /// An external program: a new one, or number `edit` changed.
+    Tool { edit: Option<usize> },
     Settings,
 }
 
@@ -217,6 +225,14 @@ pub enum ConfirmAction {
     CloseTab(usize),
     DeleteFile { pane: PaneId, which: Which, name: String, is_dir: bool },
     HostKey { reply: Option<oneshot::Sender<Option<String>>> },
+    /// Leave the theme editor without saving.
+    DiscardTheme,
+    DeleteTheme(String),
+    /// A stored password is on show; "Copy" puts this on the clipboard.
+    Secret(Zeroizing<String>),
+    /// Offer to set a master password.
+    SetMaster,
+    DeleteTool(usize),
 }
 
 pub struct Confirm {
@@ -228,13 +244,27 @@ pub struct Confirm {
     pub action: ConfirmAction,
 }
 
+impl Drop for Confirm {
+    fn drop(&mut self) {
+        if matches!(self.action, ConfirmAction::Secret(_)) {
+            zeroize::Zeroize::zeroize(&mut self.text);
+        }
+    }
+}
+
 /// Who executes the key a context-menu entry stands for.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum MenuTarget {
     Sidebar,
     Files(PaneId),
     /// A prefix-key command.
     Prefix,
+    /// The external programs, to start one for this connection: entry
+    /// number `n` is program number `n`, the one after them adds a program.
+    Tools(Option<Box<Host>>),
+    /// The colour themes: entry number `n` is theme number `n` of
+    /// `theme::all_names`, the one after them makes a new theme.
+    Themes,
 }
 
 /// A context menu; every entry is a shortcut for an existing key.
@@ -245,13 +275,53 @@ pub struct Menu {
     /// Screen position of the click that opened it.
     pub at: (u16, u16),
     pub target: MenuTarget,
+    /// Keys that work in this menu besides choosing, shown under it.
+    pub hint: &'static str,
 }
 
 pub enum Modal {
     Form(Form),
     Confirm(Confirm),
     Menu(Menu),
+    Theme(ThemeEditor),
     Help,
+}
+
+/// The theme editor: a theme of the user's own being made or changed. While
+/// it is open the whole screen is drawn in its colours.
+pub struct ThemeEditor {
+    pub name: String,
+    /// The theme this changes (its name); `None` makes a new one.
+    pub original: Option<String>,
+    /// The built-in theme it started from.
+    pub base: String,
+    pub theme: Theme,
+    /// As it was when the editor opened.
+    before: (String, Theme),
+    /// The selected part (see `theme::PARTS`), and the first one shown.
+    pub sel: usize,
+    pub scroll: usize,
+    /// What is being typed: a colour for the selected part, or the name.
+    pub input: Option<(EditorInput, String)>,
+    pub error: String,
+    copied: Option<ratatui::style::Color>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditorInput {
+    Color,
+    Name,
+}
+
+impl ThemeEditor {
+    pub fn changed(&self) -> bool {
+        self.before != (self.name.clone(), self.theme)
+    }
+
+    /// The theme a new one was copied from.
+    pub fn before_name(&self) -> &str {
+        self.before.0.strip_suffix(" copy").unwrap_or(&self.base)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +334,10 @@ pub struct Geom {
     pub new_tab: Rect,
     pub sidebar: Rect,
     pub sidebar_list: Rect,
+    /// The search line on top of the connection list.
+    pub sidebar_search: Rect,
+    /// The rows of the theme editor, with the number of the part each shows.
+    pub theme_rows: Vec<(Rect, usize)>,
     /// Collapse button of the sidebar, or the whole strip when collapsed.
     pub sidebar_toggle: Rect,
     /// Clickable column headers of the file browser.
@@ -312,6 +386,8 @@ pub struct App {
     /// when the system clipboard cannot be reached.
     pub last_copy: String,
     pub help_scroll: usize,
+    /// The colours everything is drawn in (from the settings).
+    pub theme: Theme,
     clip: Option<arboard::Clipboard>,
     /// Running inside WSL: Windows' clipboard is reachable when nothing else is.
     wsl: bool,
@@ -354,6 +430,7 @@ impl App {
     pub fn new(config: Config, vault: Vault, rt: tokio::runtime::Handle, events: Events) -> App {
         let mouse = config.settings.mouse;
         let system_clipboard = config.settings.clipboard;
+        let (theme, _) = Theme::resolve(&config.settings.theme, &config.themes, &config.settings.colors);
         App {
             config,
             vault,
@@ -372,6 +449,7 @@ impl App {
             system_clipboard,
             last_copy: String::new(),
             help_scroll: 0,
+            theme,
             clip: None,
             wsl: crate::clip::in_wsl(),
             mouse_dirty: false,
@@ -642,9 +720,9 @@ impl App {
             Some(PaneKind::Files(b)) => Target::Ssh(b.host.clone()),
             None => Target::Local,
         };
-        match target {
-            Target::Local => self.open_local(Place::Split(dir)),
-            Target::Ssh(h) | Target::Tool(h) => {
+        match target.host().cloned() {
+            None => self.open_local(Place::Split(dir)),
+            Some(h) => {
                 // Prefer the current definition of the host if it still exists.
                 let host = self.config.find_host(&h.id).cloned().unwrap_or(h);
                 self.open_host(host, Place::Split(dir), What::Shell);
@@ -668,6 +746,8 @@ impl App {
                 self.open_host(host, Place::Replace(id), What::Shell);
             }
             Target::Tool(_) => {}
+            // Run the program again.
+            Target::Program(program) => self.open_program(program, Place::Replace(id)),
         }
     }
 
@@ -807,6 +887,16 @@ impl App {
             Deferred::Startup(name) => {
                 if !name.is_empty() {
                     self.open_named(&name);
+                }
+            }
+            Deferred::Reveal(id) => {
+                if unlocked {
+                    self.reveal(&id);
+                }
+            }
+            Deferred::Tool { index, host } => {
+                if unlocked {
+                    self.run_tool(index, host);
                 }
             }
             Deferred::Nothing => {}
@@ -1259,6 +1349,26 @@ impl App {
                     b.rename(&from, &to);
                 }
             }
+            FormKind::Tool { edit } => {
+                let (name, command) = (value(&form, 0), value(&form, 1));
+                if name.is_empty() || command.is_empty() {
+                    form.error = "Name and command are both required".into();
+                    form.kind = FormKind::Tool { edit };
+                    return Some(form);
+                }
+                let place = match form.fields[2].choice {
+                    1 => ToolPlace::Split,
+                    2 => ToolPlace::Window,
+                    _ => ToolPlace::Tab,
+                };
+                let tool = Tool { name: name.clone(), command, place };
+                match edit.and_then(|i| self.config.tools.get_mut(i)) {
+                    Some(slot) => *slot = tool,
+                    None => self.config.tools.push(tool),
+                }
+                self.save_config();
+                self.notify(format!("Program '{name}' saved"));
+            }
             FormKind::Settings => {
                 let s = &mut self.config.settings;
                 let prefix = value(&form, 0).to_lowercase();
@@ -1291,6 +1401,9 @@ impl App {
                 s.passthrough_key = passthrough;
                 s.startup = startup;
                 s.clipboard = form.fields[9].choice == 0;
+                if let Some(name) = theme::all_names(&self.config.themes).get(form.fields[10].choice) {
+                    s.theme = name.clone();
+                }
                 self.system_clipboard = s.clipboard;
                 if s.ssh_binary.is_empty() {
                     s.ssh_binary = "ssh".into();
@@ -1304,6 +1417,7 @@ impl App {
                 }
                 self.save_config();
                 self.notify("Settings saved");
+                self.apply_theme();
             }
         }
         None
@@ -1319,7 +1433,7 @@ impl App {
                 // Dropping `reply` tells the waiting task the user declined.
                 _ => {}
             },
-            Some(Modal::Confirm(_)) | Some(Modal::Menu(_)) | Some(Modal::Help) | None => {}
+            Some(Modal::Confirm(_)) | Some(Modal::Menu(_)) | Some(Modal::Theme(_)) | Some(Modal::Help) | None => {}
         }
     }
 
@@ -1340,12 +1454,19 @@ impl App {
                 vec!["built-in (Alis writes it)", "terminal only (OSC 52)"],
                 (!self.system_clipboard) as usize,
             ),
+            Field::options(
+                "Colour theme",
+                theme::all_names(&self.config.themes),
+                theme::position(&s.theme, &self.config.themes),
+            ),
         ];
         self.form(
             "Settings",
             "Local shell: empty = platform default (started from MSYS2 / Git Bash: that shell). Scrollback applies to new panes.\n\
              Pass-through key (f1-f12): sends every key, the prefix too, to the pane.\n\
-             Open at startup: name of a layout preset, connection or folder.",
+             Open at startup: name of a layout preset, connection or folder.\n\
+             Colour theme: the named palettes need a terminal with 24-bit colour. The prefix \
+             key followed by T lists the themes too, and has the editor for your own.",
             fields,
             FormKind::Settings,
         );
@@ -1365,10 +1486,40 @@ impl App {
     }
 
     fn choose(&mut self, index: usize) {
-        let Some(Modal::Confirm(c)) = self.modals.pop() else { return };
+        let Some(Modal::Confirm(mut c)) = self.modals.pop() else { return };
         let key = c.buttons.get(index).map(|b| b.1).unwrap_or('n');
         let yes = key == 'y';
-        match c.action {
+        if matches!(c.action, ConfirmAction::Secret(_)) {
+            // (Dropping the dialog would no longer know what it showed.)
+            zeroize::Zeroize::zeroize(&mut c.text);
+        }
+        match std::mem::replace(&mut c.action, ConfirmAction::Quit) {
+            ConfirmAction::Secret(text) if key == 'c' => {
+                self.copy(text.to_string());
+                self.notify("Copied to the clipboard");
+            }
+            ConfirmAction::SetMaster if yes => self.vault_password(),
+            ConfirmAction::DiscardTheme if yes => {
+                if matches!(self.modals.last(), Some(Modal::Theme(_))) {
+                    self.modals.pop();
+                }
+            }
+            ConfirmAction::DeleteTheme(name) if yes => {
+                self.config.themes.retain(|t| !t.name.eq_ignore_ascii_case(&name));
+                if self.config.settings.theme.eq_ignore_ascii_case(&name) {
+                    self.config.settings.theme = "default".to_string();
+                }
+                self.save_config();
+                self.notify(format!("Theme '{name}' removed"));
+                self.apply_theme();
+            }
+            ConfirmAction::DeleteTool(index) if yes => {
+                if index < self.config.tools.len() {
+                    let tool = self.config.tools.remove(index);
+                    self.save_config();
+                    self.notify(format!("Program '{}' removed", tool.name));
+                }
+            }
             ConfirmAction::Quit => self.should_quit = yes,
             ConfirmAction::DeleteNode(path) if yes => {
                 if let Some(node) = self.config.remove(&path) {
@@ -1412,14 +1563,50 @@ impl App {
                     self.modals.pop();
                 }
             },
+            Some(Modal::Theme(_)) => self.theme_key(key),
             Some(Modal::Menu(menu)) => {
                 let n = menu.items.len().max(1);
+                let tools = matches!(menu.target, MenuTarget::Tools(_));
+                let themes = matches!(menu.target, MenuTarget::Themes);
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => menu.sel = (menu.sel + n - 1) % n,
                     KeyCode::Down | KeyCode::Char('j') => menu.sel = (menu.sel + 1) % n,
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         let sel = menu.sel;
                         self.run_menu(sel);
+                    }
+                    // The programs can be changed right where they are listed.
+                    KeyCode::Char(c @ ('e' | 'd' | 'a')) if tools => {
+                        let sel = menu.sel;
+                        self.modals.pop();
+                        match (c, self.config.tools.get(sel)) {
+                            ('e', Some(_)) => self.tool_form(Some(sel)),
+                            ('d', Some(tool)) => {
+                                let text = format!("Remove the program '{}'?", tool.name);
+                                self.confirm("Remove program", text, ConfirmAction::DeleteTool(sel));
+                            }
+                            ('a', _) => self.tool_form(None),
+                            _ => {}
+                        }
+                    }
+                    // So can the themes: edit, make a copy, remove.
+                    KeyCode::Char(c @ ('e' | 'n' | 'd')) if themes => {
+                        let sel = menu.sel;
+                        self.modals.pop();
+                        let names = theme::all_names(&self.config.themes);
+                        let name = names.get(sel).cloned().unwrap_or_else(|| self.config.settings.theme.clone());
+                        match c {
+                            'd' if sel >= names.len() => {}
+                            'd' if theme::is_built_in(&name) => {
+                                self.notify(format!("'{name}' is built in: only themes of your own can be removed"));
+                            }
+                            'd' => {
+                                let text = format!("Remove the theme '{name}'?");
+                                self.confirm("Remove theme", text, ConfirmAction::DeleteTheme(name));
+                            }
+                            'e' => self.theme_editor(&name, false),
+                            _ => self.theme_editor(&name, true),
+                        }
                     }
                     _ => {
                         self.modals.pop();
@@ -1492,6 +1679,22 @@ impl App {
                 }
                 return;
             }
+            Some(Modal::Theme(editor)) => {
+                let last = theme::PART_COUNT - 1;
+                let row = self.geom.theme_rows.iter().find(|(r, _)| hit(*r, x, y)).map(|r| r.1);
+                match (m.kind, row) {
+                    (MouseEventKind::ScrollUp, _) => editor.sel = editor.sel.saturating_sub(3),
+                    (MouseEventKind::ScrollDown, _) => editor.sel = (editor.sel + 3).min(last),
+                    // A click selects a part; one more starts typing its colour.
+                    (MouseEventKind::Down(MouseButton::Left), Some(i)) => {
+                        let again = editor.sel == i && editor.input.is_none();
+                        editor.sel = i;
+                        editor.input = again.then(|| (EditorInput::Color, String::new()));
+                    }
+                    _ => {}
+                }
+                return;
+            }
             Some(Modal::Menu(menu)) => {
                 let item = self.geom.menu_items.iter().find(|(r, _)| hit(*r, x, y)).map(|i| i.1);
                 match (m.kind, item) {
@@ -1512,7 +1715,7 @@ impl App {
         let field = self.geom.fields.iter().find(|(r, _)| hit(*r, x, y)).map(|f| f.1);
         let button = self.geom.buttons.iter().find(|(r, _)| hit(*r, x, y)).map(|b| b.1);
         match self.modals.last_mut() {
-            Some(Modal::Help) | Some(Modal::Menu(_)) => {}
+            Some(Modal::Help) | Some(Modal::Menu(_)) | Some(Modal::Theme(_)) => {}
             Some(Modal::Confirm(_)) => {
                 if let Some(i) = button {
                     self.choose(i);
@@ -1594,14 +1797,29 @@ impl App {
 
     fn sidebar_key(&mut self, key: KeyEvent) {
         if self.sidebar.filtering {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Esc => {
                     self.sidebar.filter.clear();
                     self.sidebar.filtering = false;
                 }
-                KeyCode::Enter => self.sidebar.filtering = false,
+                // Open what was found; a folder just keeps the search.
+                KeyCode::Enter => {
+                    self.sidebar.filtering = false;
+                    if let Some(row) = self.selected_row().filter(|r| !r.is_folder) {
+                        self.show_path(&row.path);
+                        self.activate_row(Place::NewTab, What::Shell);
+                    }
+                }
+                // Keep what was found on show, for the other keys to work on.
+                KeyCode::Tab => self.sidebar.filtering = false,
                 KeyCode::Backspace => {
                     self.sidebar.filter.pop();
+                    self.sidebar.sel = 0;
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.sidebar.filter.clear();
+                    self.sidebar.sel = 0;
                 }
                 KeyCode::Down => self.move_sidebar(1),
                 KeyCode::Up => self.move_sidebar(-1),
@@ -1624,6 +1842,7 @@ impl App {
             KeyCode::Enter => self.activate_row(Place::NewTab, What::Shell),
             KeyCode::Char('v') => self.activate_row(Place::Split(Dir::Horizontal), What::Shell),
             KeyCode::Char('s') => self.activate_row(Place::Split(Dir::Vertical), What::Shell),
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => self.sidebar.filtering = true,
             KeyCode::Char('f') => self.activate_row(Place::NewTab, What::Files),
             KeyCode::Char('F') => self.activate_row(Place::Split(Dir::Horizontal), What::Files),
             KeyCode::Char('t') => {
@@ -1693,6 +1912,28 @@ impl App {
             KeyCode::Char('/') => {
                 self.sidebar.filtering = true;
                 self.sidebar.filter.clear();
+            }
+            KeyCode::Char('D') => {
+                let on = !self.config.settings.list_details;
+                self.config.settings.list_details = on;
+                self.save_config();
+                self.notify(if on { "Addresses are shown in the list" } else { "The list shows names only" });
+            }
+            KeyCode::Char('I') => {
+                let on = !self.config.settings.quick_view;
+                self.config.settings.quick_view = on;
+                self.save_config();
+                self.notify(if on { "Quick view is shown under the list" } else { "Quick view is hidden" });
+            }
+            KeyCode::Char('p') => match self.selected_host() {
+                Some(host) => self.reveal(&host.id),
+                None => self.notify("Select a connection to see its stored password"),
+            },
+            KeyCode::Char('o') => {
+                let host = self.selected_host();
+                let list = self.geom.sidebar_list;
+                let row = self.sidebar.sel.saturating_sub(self.sidebar.scroll) as u16;
+                self.tools_menu(host, (list.x + 2, list.y + row + 1));
             }
             KeyCode::Char('i') => self.import_form(),
             KeyCode::Char('?') => self.show_help(),
@@ -1890,12 +2131,31 @@ impl App {
             }
             KeyCode::Char('W') => self.preset_form(),
             KeyCode::Char('K') => self.vault_password(),
+            KeyCode::Char('T') => self.themes_menu(),
+            KeyCode::F(3) | KeyCode::Char('/') => {
+                if self.focused_term().map(|s| s.search_open()).is_some() {
+                    self.focus = Focus::Pane;
+                } else {
+                    self.notify("Search works in terminal panes");
+                }
+            }
+            KeyCode::Char('e') => {
+                let host = self.focused_pane().and_then(|id| match self.panes.get(&id) {
+                    Some(PaneKind::Term(s)) => s.target.host().cloned(),
+                    Some(PaneKind::Files(b)) => Some(b.host.clone()),
+                    None => None,
+                });
+                let at = self.focused_pane().and_then(|id| self.geom.panes.iter().find(|p| p.0 == id));
+                let at = at.map_or((2, 2), |(_, _, inner)| (inner.x + 1, inner.y));
+                self.tools_menu(host, at);
+            }
             KeyCode::Char('f') | KeyCode::Char('g') => {
                 // The host of the focused pane and, if known, the directory
                 // its shell is in: the file browser opens right there.
                 let found = self.focused_pane().and_then(|id| match self.panes.get(&id) {
                     Some(PaneKind::Term(s)) => match &s.target {
                         Target::Ssh(h) | Target::Tool(h) => Some((h.clone(), s.cwd.clone())),
+                        Target::Program(p) => p.host.clone().map(|h| (h, None)),
                         Target::Local => None,
                     },
                     Some(PaneKind::Files(b)) => {
@@ -1960,6 +2220,7 @@ impl App {
         };
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match self.panes.get_mut(&id) {
+            Some(PaneKind::Term(s)) if s.search.is_some() => self.search_key(id, key),
             Some(PaneKind::Term(s)) => {
                 if shift && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                     let page = (s.rows.max(4) / 2) as isize;
@@ -2109,6 +2370,10 @@ impl App {
     }
 
     fn on_paste(&mut self, text: &str) {
+        if let Some(Modal::Theme(ThemeEditor { input: Some((_, typed)), .. })) = self.modals.last_mut() {
+            typed.extend(text.chars().filter(|c| !c.is_control()));
+            return;
+        }
         if let Some(Modal::Form(form)) = self.modals.last_mut() {
             let field = &mut form.fields[form.focus];
             if !matches!(field.kind, FieldKind::Choice(_)) {
@@ -2484,7 +2749,8 @@ impl App {
             return;
         }
         self.focus = Focus::Sidebar;
-        self.sidebar.filtering = false;
+        // A click on the search line: type there.
+        self.sidebar.filtering = hit(self.geom.sidebar_search, x, y);
         let list = self.geom.sidebar_list;
         if !hit(list, x, y) {
             return;
@@ -2587,12 +2853,437 @@ impl App {
     }
 
     fn paste_into_panes(&mut self, text: &str) {
+        // A pane that is being searched takes it as what to search for.
+        if let Some(s) = self.focused_term().filter(|s| s.search.is_some()) {
+            let line = text.lines().next().unwrap_or_default();
+            let query = s.search.as_ref().map(|search| search.query.clone()).unwrap_or_default() + line;
+            s.search_for(query);
+            return;
+        }
         for id in self.input_targets() {
             if let Some(PaneKind::Term(s)) = self.panes.get_mut(&id) {
                 if s.is_alive() {
                     s.paste(text);
                 }
             }
+        }
+    }
+
+    /// Take the colours from the settings.
+    fn apply_theme(&mut self) {
+        let settings = &self.config.settings;
+        let (theme, unknown) = Theme::resolve(&settings.theme, &self.config.themes, &settings.colors);
+        self.theme = theme;
+        if !unknown.is_empty() {
+            self.notify(format!("Settings: cannot use these colours: {}", unknown.join(", ")));
+        }
+    }
+
+    /// The colours to draw with: those of the theme being edited, or of the
+    /// one under the cursor in the list of themes, so that either can be
+    /// seen before it is chosen.
+    pub fn shown_theme(&self) -> Theme {
+        let editor = self.modals.iter().rev().find_map(|m| match m {
+            Modal::Theme(editor) => Some(editor.theme),
+            _ => None,
+        });
+        let listed = || match self.modals.last() {
+            Some(Modal::Menu(Menu { target: MenuTarget::Themes, sel, .. })) => {
+                let name = theme::all_names(&self.config.themes).into_iter().nth(*sel)?;
+                Some(Theme::resolve(&name, &self.config.themes, &self.config.settings.colors).0)
+            }
+            _ => None,
+        };
+        editor.or_else(listed).unwrap_or(self.theme)
+    }
+
+    /// The list of themes: move through it to see them, Enter chooses.
+    fn themes_menu(&mut self) {
+        let customs = &self.config.themes;
+        let names = theme::all_names(customs);
+        let mut items: Vec<(String, KeyCode)> = names
+            .iter()
+            .map(|name| {
+                let label = if theme::is_built_in(name) { name.clone() } else { format!("{name}  (yours)") };
+                (label, KeyCode::Null)
+            })
+            .collect();
+        items.push(("New theme ...".to_string(), KeyCode::Null));
+        let sel = theme::position(&self.config.settings.theme, customs);
+        // Out of the way of the connection list, which shows the colours too.
+        let at = (self.geom.workspace.x + 2, self.geom.workspace.y + 1);
+        self.modals.push(Modal::Menu(Menu {
+            title: "Colour theme".to_string(),
+            items,
+            sel,
+            at,
+            target: MenuTarget::Themes,
+            hint: "e edit  n copy  d remove",
+        }));
+    }
+
+    /// Open the editor on the theme called `from`: on the theme itself when
+    /// it is one of the user's, otherwise - or when `copy` says so - on a
+    /// new theme that starts out as a copy of it.
+    fn theme_editor(&mut self, from: &str, copy: bool) {
+        let customs = &self.config.themes;
+        let (colours, _) = Theme::named(from, customs);
+        let own = customs.iter().find(|c| c.name.trim().eq_ignore_ascii_case(from.trim()));
+        let own = own.filter(|_| !theme::is_built_in(from));
+        let base = match own {
+            Some(custom) => custom.base.clone(),
+            None if theme::is_built_in(from) => from.trim().to_lowercase(),
+            None => "default".to_string(),
+        };
+        let (name, original) = match own {
+            Some(custom) if !copy => (custom.name.clone(), Some(custom.name.clone())),
+            _ => {
+                // A name nobody has yet.
+                let taken = theme::all_names(customs);
+                let free = |name: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(name));
+                let first = format!("{} copy", from.trim());
+                let more = (2..).map(|n| format!("{} copy {n}", from.trim()));
+                (std::iter::once(first).chain(more).find(free).unwrap_or_default(), None)
+            }
+        };
+        self.modals.push(Modal::Theme(ThemeEditor {
+            before: (name.clone(), colours),
+            name,
+            original,
+            base,
+            theme: colours,
+            sel: 0,
+            scroll: 0,
+            input: None,
+            error: String::new(),
+            copied: None,
+        }));
+    }
+
+    fn theme_key(&mut self, key: KeyEvent) {
+        let Some(Modal::Theme(mut ed)) = self.modals.pop() else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let last = theme::PART_COUNT - 1;
+        ed.error.clear();
+
+        // Typing a colour or the name.
+        if let Some((what, mut text)) = ed.input.take() {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if what == EditorInput::Name => match text.trim() {
+                    "" => {
+                        ed.error = "A theme needs a name".to_string();
+                        ed.input = Some((what, text));
+                    }
+                    name => ed.name = name.to_string(),
+                },
+                KeyCode::Enter => match theme::parse(&text) {
+                    Some(color) => ed.theme.set_color(ed.sel, color),
+                    None => {
+                        ed.error = format!(
+                            "'{}' is no colour. Use #rrggbb, a number from 0 to 255, a name (red, lightblue ...) or default",
+                            text.trim()
+                        );
+                        ed.input = Some((what, text));
+                    }
+                },
+                KeyCode::Backspace => {
+                    text.pop();
+                    ed.input = Some((what, text));
+                }
+                KeyCode::Char('u') if ctrl => ed.input = Some((what, String::new())),
+                KeyCode::Char(c) if !ctrl => {
+                    text.push(c);
+                    ed.input = Some((what, text));
+                }
+                _ => ed.input = Some((what, text)),
+            }
+            return self.modals.push(Modal::Theme(ed));
+        }
+
+        let base = Theme::named(&ed.base, &[]).0;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => ed.sel = ed.sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => ed.sel = (ed.sel + 1).min(last),
+            KeyCode::PageUp => ed.sel = ed.sel.saturating_sub(10),
+            KeyCode::PageDown => ed.sel = (ed.sel + 10).min(last),
+            KeyCode::Home => ed.sel = 0,
+            KeyCode::End => ed.sel = last,
+            KeyCode::Enter => ed.input = Some((EditorInput::Color, String::new())),
+            KeyCode::Char('n') => ed.input = Some((EditorInput::Name, ed.name.clone())),
+            // A little more or less of red, green or blue.
+            KeyCode::Char(c @ ('r' | 'g' | 'b' | 'R' | 'G' | 'B')) => {
+                let now = ed.theme.color(ed.sel);
+                // (A colour of the terminal's own: start from what it usually is.)
+                let palette = ratatui::style::Color::Indexed(ed.sel.saturating_sub(theme::PARTS.len()) as u8);
+                let start = match now {
+                    Some(color) => theme::rgb_of(color),
+                    None => theme::rgb_of(palette),
+                };
+                let (mut r, mut g, mut b) = start.unwrap_or((128, 128, 128));
+                let step = |v: &mut u8| *v = if c.is_lowercase() { v.saturating_add(8) } else { v.saturating_sub(8) };
+                match c.to_ascii_lowercase() {
+                    'r' => step(&mut r),
+                    'g' => step(&mut g),
+                    _ => step(&mut b),
+                }
+                ed.theme.set_color(ed.sel, ratatui::style::Color::Rgb(r, g, b));
+            }
+            KeyCode::Char('c') => ed.copied = ed.theme.color(ed.sel),
+            KeyCode::Char('v') => match ed.copied {
+                Some(color) => ed.theme.set_color(ed.sel, color),
+                None => ed.error = "Nothing copied yet: c copies the selected colour".to_string(),
+            },
+            // The terminal's own colour: its text or background, or the
+            // colour it has for that number of the panes' sixteen.
+            KeyCode::Char('t') => {
+                let own = match ed.sel.checked_sub(theme::PARTS.len()) {
+                    Some(n) => ratatui::style::Color::Indexed(n as u8),
+                    None => ratatui::style::Color::Reset,
+                };
+                ed.theme.set_color(ed.sel, own);
+            }
+            // As in the theme this one started from.
+            KeyCode::Char('d') | KeyCode::Delete => match base.color(ed.sel) {
+                Some(color) => ed.theme.set_color(ed.sel, color),
+                None => ed.theme.ansi = None,
+            },
+            // The panes' sixteen colours: the theme's, or all the terminal's.
+            KeyCode::Char('a') => {
+                ed.theme.ansi = match ed.theme.ansi {
+                    Some(_) => None,
+                    None => base.ansi.or_else(|| {
+                        Some(std::array::from_fn(|i| ratatui::style::Color::Indexed(i as u8)))
+                    }),
+                };
+            }
+            KeyCode::Char('s') | KeyCode::F(2) => {
+                return match self.save_theme(&ed) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        ed.error = error;
+                        self.modals.push(Modal::Theme(ed));
+                    }
+                };
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if ed.changed() {
+                    self.modals.push(Modal::Theme(ed));
+                    let text = "Leave the editor and lose the changes to this theme?".to_string();
+                    self.confirm("Theme not saved", text, ConfirmAction::DiscardTheme);
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.modals.push(Modal::Theme(ed));
+    }
+
+    /// Keep the edited theme and switch to it.
+    fn save_theme(&mut self, ed: &ThemeEditor) -> Result<(), String> {
+        let name = ed.name.trim();
+        if theme::is_built_in(name) {
+            return Err(format!("'{name}' is a built-in theme: give yours another name (n)"));
+        }
+        let same = |c: &theme::Custom, other: &str| c.name.trim().eq_ignore_ascii_case(other.trim());
+        let original = ed.original.as_deref();
+        let themes = &mut self.config.themes;
+        if themes.iter().any(|c| same(c, name) && !original.is_some_and(|o| same(c, o))) {
+            return Err(format!("There is a theme called '{name}' already: give this one another name (n)"));
+        }
+        let custom = ed.theme.to_custom(name, &ed.base);
+        match original.and_then(|o| themes.iter_mut().find(|c| same(c, o))) {
+            Some(slot) => *slot = custom,
+            None => themes.push(custom),
+        }
+        self.config.settings.theme = name.to_string();
+        self.save_config();
+        self.notify(format!("Theme '{name}' saved"));
+        self.apply_theme();
+        Ok(())
+    }
+
+    /// What the window of the terminal Alis runs in should be called: the
+    /// active tab, and which of how many it is.
+    pub fn window_title(&self) -> String {
+        let Some(tab) = self.tab() else { return "Alis".to_string() };
+        let name: String = self.pane_label(tab.focus).chars().filter(|c| !c.is_control()).collect();
+        match self.tabs.len() {
+            1 => format!("{name} - Alis"),
+            n => format!("{name} ({}/{n}) - Alis", self.active_tab + 1),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stored passwords on show, external programs
+    // -----------------------------------------------------------------------
+
+    /// Stored passwords are only handed out - shown, or passed to an
+    /// external program - from a vault that has a master password and is
+    /// open. Returns whether that is so. When it is not, this says why or
+    /// asks for what is missing; `then` is carried on with after an unlock.
+    fn secrets_open(&mut self, then: Deferred) -> bool {
+        if !self.vault.exists() || self.vault.is_keyfile() {
+            let text = if self.vault.exists() {
+                "Stored passwords are only shown when a master password protects the vault. \
+                 This vault has none: it opens by itself, so anyone at this keyboard could read them.\n\n\
+                 Set a master password now?"
+            } else {
+                "There is no password vault yet, so no password is stored. Stored passwords are only \
+                 shown when a master password protects the vault.\n\n\
+                 Create the vault and set a master password now?"
+            };
+            self.modals.push(Modal::Confirm(Confirm {
+                title: "A master password is needed".to_string(),
+                text: text.to_string(),
+                buttons: vec![("Set master password", 'y'), ("Cancel", 'n')],
+                sel: 0,
+                action: ConfirmAction::SetMaster,
+            }));
+            false
+        } else if !self.vault.is_unlocked() {
+            self.ask_unlock(then);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Show the password (and key passphrase) stored for a connection.
+    fn reveal(&mut self, id: &str) {
+        let Some(host) = self.config.find_host(id).cloned() else { return };
+        if !self.secrets_open(Deferred::Reveal(id.to_string())) {
+            return;
+        }
+        let Some(secret) = self.vault.get(id).filter(|s| !s.is_empty()).cloned() else {
+            return self.notify(format!("No password is stored for '{}'", host.name));
+        };
+        let mut lines = Vec::new();
+        if !secret.password.is_empty() {
+            lines.push(format!("Password:  {}", secret.password));
+        }
+        if !secret.passphrase.is_empty() {
+            lines.push(format!("Key passphrase:  {}", secret.passphrase));
+        }
+        let copy = if secret.password.is_empty() { &secret.passphrase } else { &secret.password };
+        self.modals.push(Modal::Confirm(Confirm {
+            title: format!("Stored for {}", host.name),
+            text: lines.join("\n"),
+            buttons: vec![("Copy", 'c'), ("Close", 'n')],
+            sel: 1,
+            action: ConfirmAction::Secret(Zeroizing::new(copy.clone())),
+        }));
+    }
+
+    /// The list of external programs, to start one for `host`.
+    fn tools_menu(&mut self, host: Option<Host>, at: (u16, u16)) {
+        let mut items: Vec<(String, KeyCode)> =
+            self.config.tools.iter().map(|t| (t.name.clone(), KeyCode::Null)).collect();
+        items.push(("Add a program ...".to_string(), KeyCode::Null));
+        let title = match &host {
+            Some(h) => format!("Open {} with", h.name),
+            None => "External programs".to_string(),
+        };
+        let hint = if self.config.tools.is_empty() { "" } else { "e edit  d remove" };
+        let target = MenuTarget::Tools(host.map(Box::new));
+        self.modals.push(Modal::Menu(Menu { title, items, sel: 0, at, target, hint }));
+    }
+
+    fn tool_form(&mut self, edit: Option<usize>) {
+        let tool = edit.and_then(|i| self.config.tools.get(i).cloned());
+        let place = match tool.as_ref().map(|t| t.place) {
+            Some(ToolPlace::Split) => 1,
+            Some(ToolPlace::Window) => 2,
+            _ => 0,
+        };
+        let places = vec![
+            "a new tab (terminal programs)",
+            "a split next to the pane",
+            "its own window (WinSCP, a browser ...)",
+        ];
+        let fields = vec![
+            Field::text("Name", tool.as_ref().map(|t| t.name.clone()).unwrap_or_default()),
+            Field::text("Command", tool.map(|t| t.command).unwrap_or_default()),
+            Field::choice("Runs in", places, place),
+        ];
+        let note = "Command: the program and its arguments; quote what has spaces in it.\n\
+                    {host} {port} {user} {name} {target} {key} {password} stand for the connection's.\n\
+                    Examples:   ping {host}     https://{host}\n\
+                    \"C:\\Program Files (x86)\\WinSCP\\WinSCP.exe\" sftp://{user}:{password}@{host}:{port}/\n\
+                    {password} needs a vault with a master password, and other programs of yours can read it \
+                    from the command line.";
+        let title = if edit.is_some() { "Edit external program" } else { "New external program" };
+        self.form(title, note, fields, FormKind::Tool { edit });
+    }
+
+    /// Start external program number `index`, for a connection if there is one.
+    fn run_tool(&mut self, index: usize, host: Option<Host>) {
+        let Some(tool) = self.config.tools.get(index).cloned() else { return };
+        if tool.needs_host() && host.is_none() {
+            return self.notify(format!("'{}' is for a connection: select one first", tool.name));
+        }
+        let mut password = Zeroizing::new(String::new());
+        if tool.needs_password() {
+            if !self.secrets_open(Deferred::Tool { index, host: host.clone() }) {
+                return;
+            }
+            let stored = host.as_ref().and_then(|h| self.vault.get(&h.id));
+            *password = stored.map(|s| s.password.clone()).unwrap_or_default();
+        }
+        let argv = tool.argv(host.as_ref(), &password);
+        if tool.place == ToolPlace::Window {
+            return match crate::launch::detached(&argv) {
+                Ok(()) => self.notify(format!("Started {}", tool.name)),
+                Err(e) => self.notify(format!("{}: {e:#}", tool.name)),
+            };
+        }
+        // What the pane shows of the command line: never the password.
+        let shown = tool.argv(host.as_ref(), "\u{2022}\u{2022}\u{2022}\u{2022}").into_iter();
+        let quoted = shown.map(|arg| if arg.contains(' ') { format!("\"{arg}\"") } else { arg });
+        let line = quoted.collect::<Vec<_>>().join(" ");
+        let place = match tool.place {
+            ToolPlace::Split if self.tab().is_some() => Place::Split(Dir::Horizontal),
+            _ => Place::NewTab,
+        };
+        self.open_program(Program { name: tool.name, argv, line, host }, place);
+    }
+
+    fn open_program(&mut self, program: Program, place: Place) {
+        let id = self.alloc_id(place);
+        let (rows, cols) = self.guess_size();
+        let s = Session::program(id, program, rows, cols, &self.config.settings, self.events.clone());
+        self.place_pane(id, PaneKind::Term(s), place);
+    }
+
+    // -----------------------------------------------------------------------
+    // Search in a pane
+    // -----------------------------------------------------------------------
+
+    /// Keys of a terminal pane while its search bar is open.
+    fn search_key(&mut self, id: PaneId, key: KeyEvent) {
+        let Some(PaneKind::Term(s)) = self.panes.get_mut(&id) else { return };
+        let Some(query) = s.search.as_ref().map(|search| search.query.clone()) else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let page = s.rows.max(2) as isize - 1;
+        let found = match key.code {
+            KeyCode::Esc => return s.search_close(),
+            KeyCode::Enter | KeyCode::F(3) if shift => s.search_step(false),
+            KeyCode::Enter | KeyCode::Up | KeyCode::F(3) => s.search_step(true),
+            KeyCode::Down => s.search_step(false),
+            KeyCode::PageUp => return s.scroll(page),
+            KeyCode::PageDown => return s.scroll(-page),
+            KeyCode::Backspace => {
+                let mut query = query;
+                query.pop();
+                s.search_for(query)
+            }
+            KeyCode::Char('u') if ctrl => s.search_for(String::new()),
+            KeyCode::Char(c) if !ctrl => s.search_for(format!("{query}{c}")),
+            _ => return,
+        };
+        if found == Found::Wrapped {
+            self.notify("Search went round: there are no more matches in that direction");
         }
     }
 
@@ -2622,6 +3313,7 @@ impl App {
             sel: 0,
             at,
             target,
+            hint: "",
         }));
     }
 
@@ -2633,6 +3325,26 @@ impl App {
             MenuTarget::Sidebar => self.sidebar_key(key),
             MenuTarget::Files(pane) => self.files_key(pane, key),
             MenuTarget::Prefix => self.prefix_command(key),
+            MenuTarget::Tools(host) => {
+                if index < self.config.tools.len() {
+                    self.run_tool(index, host.map(|h| *h));
+                } else {
+                    self.tool_form(None);
+                }
+            }
+            MenuTarget::Themes => match theme::all_names(&self.config.themes).get(index) {
+                Some(name) => {
+                    self.config.settings.theme = name.clone();
+                    self.save_config();
+                    self.notify(format!("Colour theme: {name}"));
+                    // (Says so when a colour of the settings cannot be used.)
+                    self.apply_theme();
+                }
+                None => {
+                    let from = self.config.settings.theme.clone();
+                    self.theme_editor(&from, true);
+                }
+            },
         }
     }
 
@@ -2650,6 +3362,10 @@ impl App {
                 ("Import ...", ch('i')),
                 ("Export ...", ch('x')),
                 ("Local shell", ch('l')),
+                ("Search", ch('/')),
+                ("Addresses in the list on / off", ch('D')),
+                ("Quick view on / off", ch('I')),
+                ("External programs ...", ch('o')),
                 ("Fold all folders", ch('<')),
                 ("Unfold all folders", ch('>')),
                 ("Collapse sidebar", ch('b')),
@@ -2677,6 +3393,8 @@ impl App {
                 ("Open 2x2 grid", ch('g')),
                 ("SFTP browser", ch('f')),
                 ("Transfer with scp", ch('t')),
+                ("Open with ...", ch('o')),
+                ("Show password", ch('p')),
                 ("Edit / move", ch('e')),
                 ("Delete", ch('d')),
                 ("Export ...", ch('x')),
@@ -2691,6 +3409,7 @@ impl App {
 
     /// Start whatever was asked for on the command line or in the settings.
     pub fn startup(&mut self, open: Option<&str>) {
+        self.apply_theme();
         if let Err(e) = self.vault.auto_unlock() {
             self.notify(format!("Password vault: {e:#}"));
         }
@@ -2831,7 +3550,7 @@ impl App {
                 let (host, files) = match self.panes.get(id) {
                     Some(PaneKind::Term(s)) => match &s.target {
                         Target::Ssh(h) | Target::Tool(h) => (Some(h.id.clone()), false),
-                        Target::Local => (None, false),
+                        Target::Local | Target::Program(_) => (None, false),
                     },
                     Some(PaneKind::Files(b)) => (Some(b.host.id.clone()), true),
                     None => (None, false),

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use crate::layout::Dir;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -228,6 +228,16 @@ pub struct Settings {
     /// Built-in clipboard: Alis writes the system clipboard itself. When
     /// off, copied text is only handed to the hosting terminal (OSC 52).
     pub clipboard: bool,
+    /// Name of the colour theme (see theme.rs for the ones built in).
+    pub theme: String,
+    /// Single colours that replace those of the theme: part name -> colour
+    /// ("#rrggbb", a colour name, or a number from the 256-colour table).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub colors: BTreeMap<String, String>,
+    /// Show "user@host" next to the names in the connection list.
+    pub list_details: bool,
+    /// Show the selected connection's details under the connection list.
+    pub quick_view: bool,
 }
 
 impl Default for Settings {
@@ -244,6 +254,10 @@ impl Default for Settings {
             passthrough_key: "f12".into(),
             startup: String::new(),
             clipboard: true,
+            theme: "default".into(),
+            colors: BTreeMap::new(),
+            list_details: true,
+            quick_view: true,
         }
     }
 }
@@ -266,12 +280,92 @@ impl Settings {
     }
 }
 
+/// Where an external program runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolPlace {
+    /// In a pane of its own, in a new tab (programs that use the terminal).
+    #[default]
+    Tab,
+    /// In a pane next to the focused one.
+    Split,
+    /// On its own, outside Alis (programs with a window of their own).
+    Window,
+}
+
+/// An external program that can be started for a connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tool {
+    pub name: String,
+    /// The command line. `{host}`, `{port}`, `{user}`, `{name}`, `{target}`
+    /// (user@host), `{key}` (the key file) and `{password}` stand for the
+    /// connection's.
+    pub command: String,
+    #[serde(default)]
+    pub place: ToolPlace,
+}
+
+/// What can stand in a tool's command line for a part of the connection.
+pub const TOOL_PARTS: [&str; 7] = ["{host}", "{port}", "{user}", "{name}", "{target}", "{key}", PASSWORD_PART];
+const PASSWORD_PART: &str = "{password}";
+
+/// For an address: everything but letters, digits and `-._~` as %XX.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+impl Tool {
+    /// Does the command line refer to a connection at all?
+    pub fn needs_host(&self) -> bool {
+        TOOL_PARTS.iter().any(|part| self.command.contains(part))
+    }
+
+    /// Does it hand the stored password to the program?
+    pub fn needs_password(&self) -> bool {
+        self.command.contains(PASSWORD_PART)
+    }
+
+    /// Program and arguments, the connection's details filled in. A value
+    /// with spaces in it stays one argument. In an argument that is an
+    /// address ("sftp://{user}:{password}@{host}"), user and password are
+    /// written the way addresses need them (%XX for special characters).
+    pub fn argv(&self, host: Option<&Host>, password: &str) -> Vec<String> {
+        let fill = |arg: String| {
+            let Some(h) = host else { return arg };
+            let address = arg.contains("://");
+            let part = |value: &str| if address { percent_encode(value) } else { value.to_string() };
+            arg.replace("{host}", &h.host)
+                .replace("{port}", &h.port.to_string())
+                .replace("{user}", &part(&h.effective_user()))
+                .replace("{name}", &h.name)
+                .replace("{target}", &h.target())
+                .replace("{key}", &expand_tilde(h.key_path.trim()).to_string_lossy())
+                .replace(PASSWORD_PART, &part(password))
+        };
+        crate::session::pty::split_args(&self.command).into_iter().map(fill).collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub settings: Settings,
     #[serde(default)]
     pub nodes: Vec<Node>,
+    /// External programs (see `Tool`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Tool>,
+    /// Colour themes of the user's own (see theme.rs); made with the editor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<crate::theme::Custom>,
     /// Where this config is persisted; `None` keeps it in memory only.
     #[serde(skip)]
     pub file: Option<PathBuf>,
@@ -367,31 +461,39 @@ impl Config {
     }
 
     /// Flatten the tree into visible rows, honoring folder expansion and an
-    /// optional case-insensitive filter (which shows matching hosts and their
-    /// ancestor folders).
+    /// optional search. The search is case-insensitive and every word of it
+    /// has to be found: in a connection's name, address, user or
+    /// description, or in the name of a preset or folder. What matches is
+    /// shown with the folders it is in; a folder that matches is shown with
+    /// everything in it.
     pub fn rows(&self, filter: &str) -> Vec<Row> {
         let mut out = Vec::new();
         let filter = filter.to_lowercase();
-        fn matches(node: &Node, filter: &str) -> bool {
+        let words: Vec<&str> = filter.split_whitespace().collect();
+        fn found(words: &[&str], texts: &[&str]) -> bool {
+            let texts: Vec<String> = texts.iter().map(|t| t.to_lowercase()).collect();
+            words.iter().all(|w| texts.iter().any(|t| t.contains(w)))
+        }
+        fn matches(node: &Node, words: &[&str]) -> bool {
             match node {
-                Node::Host(h) => {
-                    h.name.to_lowercase().contains(filter)
-                        || h.host.to_lowercase().contains(filter)
-                        || h.user.to_lowercase().contains(filter)
-                }
-                Node::Folder(f) => f.children.iter().any(|c| matches(c, filter)),
-                Node::Preset(p) => p.name.to_lowercase().contains(filter),
+                Node::Host(h) => found(words, &[&h.name, &h.host, &h.user, &h.description, &h.display()]),
+                Node::Folder(f) => found(words, &[&f.name]) || f.children.iter().any(|c| matches(c, words)),
+                Node::Preset(p) => found(words, &[&p.name]),
             }
         }
-        fn walk(nodes: &[Node], path: &mut Vec<usize>, filter: &str, out: &mut Vec<Row>) {
+        fn walk(nodes: &[Node], path: &mut Vec<usize>, words: &[&str], out: &mut Vec<Row>) {
+            let searching = !words.is_empty();
             for (i, node) in nodes.iter().enumerate() {
-                if !filter.is_empty() && !matches(node, filter) {
+                if searching && !matches(node, words) {
                     continue;
                 }
                 path.push(i);
                 match node {
                     Node::Folder(f) => {
-                        let open = f.expanded || !filter.is_empty();
+                        let open = f.expanded || searching;
+                        // A folder found by its own name shows all it holds.
+                        let words = if searching && found(words, &[&f.name]) { &[][..] } else { words };
+                        let filter = words;
                         out.push(Row {
                             path: path.clone(),
                             depth: path.len() - 1,
@@ -427,7 +529,7 @@ impl Config {
                 path.pop();
             }
         }
-        walk(&self.nodes, &mut Vec::new(), &filter, &mut out);
+        walk(&self.nodes, &mut Vec::new(), &words, &mut out);
         out
     }
 
@@ -720,6 +822,48 @@ mod tests {
 
     fn folder(name: &str, children: Vec<Node>) -> Node {
         Node::Folder(Folder { name: name.into(), expanded: true, children })
+    }
+
+    #[test]
+    fn tool_command_lines_are_filled_in() {
+        let host = Host {
+            id: "h".into(),
+            name: "web 1".into(),
+            host: "10.0.0.5".into(),
+            port: 2222,
+            user: "ops".into(),
+            backend: Backend::Native,
+            auth: Auth::Password,
+            key_path: String::new(),
+            extra_args: String::new(),
+            description: String::new(),
+            has_secret: true,
+        };
+        let tool = |command: &str| Tool { name: "t".into(), command: command.into(), place: ToolPlace::Window };
+        // A value with a space in it stays one argument; quotes group.
+        let t = tool(r#""C:\Program Files\App\app.exe" /title {name} {user}@{host}:{port} {target}"#);
+        assert_eq!(
+            t.argv(Some(&host), ""),
+            [r"C:\Program Files\App\app.exe", "/title", "web 1", "ops@10.0.0.5:2222", "ops@10.0.0.5"]
+        );
+        assert!(t.needs_host() && !t.needs_password());
+        // In an address, user and password are written as addresses need them.
+        let t = tool("winscp.exe sftp://{user}:{password}@{host}:{port}/ /rawsettings x={password}");
+        assert_eq!(
+            t.argv(Some(&host), "p@ss/w:rd 1"),
+            ["winscp.exe", "sftp://ops:p%40ss%2Fw%3Ard%201@10.0.0.5:2222/", "/rawsettings", "x=p@ss/w:rd 1"]
+        );
+        assert!(t.needs_password());
+        // Nothing to fill in: no connection needed.
+        let t = tool("htop -d 5");
+        assert!(!t.needs_host());
+        assert_eq!(t.argv(None, ""), ["htop", "-d", "5"]);
+        // Programs survive saving and loading; old files without any still load.
+        let mut config = Config::default();
+        config.tools.push(tool("ping {host}"));
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(back.tools.len() == 1 && back.tools[0].place == ToolPlace::Window);
+        assert!(!serde_json::to_string(&Config::default()).unwrap().contains("tools"));
     }
 
     fn host(name: &str) -> Node {

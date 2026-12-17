@@ -137,6 +137,63 @@ pub enum Target {
     Ssh(Host),
     /// A one-off helper command such as `scp`.
     Tool(Host),
+    /// An external program (see `config::Tool`).
+    Program(Program),
+}
+
+/// An external program running in a pane.
+#[derive(Clone)]
+pub struct Program {
+    pub name: String,
+    pub argv: Vec<String>,
+    /// The command line as the pane shows it (a password in it left out).
+    pub line: String,
+    /// The connection it was started for, if any.
+    pub host: Option<Host>,
+}
+
+impl Target {
+    /// The connection a pane belongs to.
+    pub fn host(&self) -> Option<&Host> {
+        match self {
+            Target::Local => None,
+            Target::Ssh(h) | Target::Tool(h) => Some(h),
+            Target::Program(p) => p.host.as_ref(),
+        }
+    }
+}
+
+/// A place in a pane's text where the search text stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    /// The line, counted from the oldest line of the scrollback.
+    pub line: usize,
+    pub col: u16,
+    /// One past its last column.
+    pub end: u16,
+}
+
+/// A search through a pane's scrollback and screen.
+#[derive(Default)]
+pub struct Search {
+    pub query: String,
+    /// Everything found, oldest first.
+    pub hits: Vec<Hit>,
+    /// The hit the view was last moved to.
+    pub at: Option<usize>,
+    /// Lines above the live screen when the hits were found.
+    pub history: usize,
+    /// The pane's text has changed since.
+    stale: bool,
+}
+
+/// What a step to the next hit came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Nothing,
+    Hit,
+    /// A hit, reached by going round from the other end.
+    Wrapped,
 }
 
 enum Io {
@@ -192,6 +249,10 @@ pub struct Session {
     pub passthrough: bool,
     /// The character sets the program has selected (line drawing).
     charsets: charset::Charsets,
+    /// The search bar of this pane, while it is open.
+    pub search: Option<Search>,
+    /// What was searched for last; the search bar opens with it.
+    pub last_search: String,
     io: Io,
     autofill: Option<Autofill>,
 }
@@ -278,6 +339,8 @@ impl Session {
             copied: None,
             passthrough: false,
             charsets: charset::Charsets::default(),
+            search: None,
+            last_search: String::new(),
             io,
             autofill: None,
         }
@@ -331,7 +394,7 @@ impl Session {
     ) -> Session {
         let host = match &target {
             Target::Ssh(h) | Target::Tool(h) => h.clone(),
-            Target::Local => unreachable!("system sessions always have a host"),
+            Target::Local | Target::Program(_) => unreachable!("system sessions always have a host"),
         };
         let line = cmd
             .get_argv()
@@ -353,6 +416,34 @@ impl Session {
                         });
                     }
                 }
+                s
+            }
+            Err(e) => Session::failed(target, rows, cols, &e),
+        }
+    }
+
+    /// Run an external program in a pane.
+    pub fn program(
+        pane: PaneId,
+        program: Program,
+        rows: u16,
+        cols: u16,
+        settings: &Settings,
+        events: Events,
+    ) -> Session {
+        let line = program.line.clone();
+        let mut argv = program.argv.iter();
+        let mut cmd = CommandBuilder::new(argv.next().map(String::as_str).unwrap_or_default());
+        cmd.args(argv);
+        cmd.env("TERM", "xterm-256color");
+        if let Some(home) = crate::config::home_dir() {
+            cmd.cwd(home);
+        }
+        let target = Target::Program(program);
+        match pty::spawn(cmd, pane, rows, cols, events) {
+            Ok(h) => {
+                let mut s = Session::new(target, rows, cols, settings.scrollback, Io::Pty(h), Status::Connected);
+                s.parser.process(format!("\x1b[2m$ {line}\x1b[0m\r\n").as_bytes());
                 s
             }
             Err(e) => Session::failed(target, rows, cols, &e),
@@ -423,6 +514,7 @@ impl Session {
         self.rows = rows;
         self.cols = cols;
         self.selection = None;
+        self.search_stale();
         self.parser.set_size(nz(rows), nz(cols));
         match &self.io {
             Io::Pty(h) => h.resize(rows, cols),
@@ -434,6 +526,7 @@ impl Session {
     /// Feed backend output into the terminal emulator.
     pub fn feed(&mut self, data: &[u8]) {
         self.parser.process(&self.charsets.translate(data));
+        self.search_stale();
         let cb = self.parser.callbacks_mut();
         let replies = std::mem::take(&mut cb.replies);
         if let Some(dir) = cb.cwd.take() {
@@ -507,6 +600,145 @@ impl Session {
         self.selection = None;
     }
 
+    // -----------------------------------------------------------------------
+    // Search
+    // -----------------------------------------------------------------------
+
+    /// Every line of the pane, oldest first, and how many of them lie above
+    /// the live screen.
+    fn lines(&mut self) -> (Vec<String>, usize) {
+        let (rows, cols) = (usize::from(self.rows.max(1)), self.cols);
+        let screen = self.parser.screen_mut();
+        let keep = screen.scrollback();
+        screen.set_scrollback(usize::MAX);
+        let history = screen.scrollback();
+        let mut lines = Vec::with_capacity(history + rows);
+        // A page at a time, from the top of the history to the live screen.
+        let mut offset = history;
+        loop {
+            screen.set_scrollback(offset);
+            let first = history - offset;
+            for (row, text) in screen.rows(0, cols).enumerate() {
+                // (The last page overlaps the one before it.)
+                if first + row == lines.len() {
+                    lines.push(text);
+                }
+            }
+            if offset == 0 {
+                break;
+            }
+            offset = offset.saturating_sub(rows);
+        }
+        screen.set_scrollback(keep);
+        (lines, history)
+    }
+
+    fn search_stale(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.stale = true;
+        }
+    }
+
+    /// Bring the hits up to date with the pane's text. Cheap when nothing
+    /// has changed; called before the pane is drawn.
+    pub fn search_refresh(&mut self) {
+        if !self.search.as_ref().is_some_and(|s| s.stale) {
+            return;
+        }
+        let (lines, history) = self.lines();
+        let Some(search) = &mut self.search else { return };
+        let needle: Vec<char> = search.query.to_lowercase().chars().collect();
+        let current = search.at.and_then(|i| search.hits.get(i).copied());
+        let mut hits = Vec::new();
+        for (n, line) in lines.iter().enumerate().filter(|_| !needle.is_empty()) {
+            // Every character in lower case, with the columns it covers.
+            let mut cells: Vec<(char, u16, u16)> = Vec::new();
+            let mut col = 0u16;
+            for c in line.chars() {
+                let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
+                // (A combining mark belongs to the cell before it.)
+                let (at, end) = if width == 0 { (col.saturating_sub(1), col.max(1)) } else { (col, col + width) };
+                cells.extend(c.to_lowercase().map(|lower| (lower, at, end)));
+                col += width;
+            }
+            let mut i = 0;
+            while i + needle.len() <= cells.len() {
+                let here = &cells[i..i + needle.len()];
+                if here.iter().map(|cell| cell.0).eq(needle.iter().copied()) {
+                    hits.push(Hit { line: n, col: here[0].1, end: here[here.len() - 1].2 });
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        search.at = current.and_then(|hit| hits.iter().position(|h| *h == hit));
+        search.hits = hits;
+        search.history = history;
+        search.stale = false;
+    }
+
+    /// Open the search bar, with what was searched for last.
+    pub fn search_open(&mut self) {
+        let query = self.last_search.clone();
+        self.search = Some(Search { query, stale: true, ..Search::default() });
+        self.selection = None;
+        self.search_step(true);
+    }
+
+    /// Close the search bar. The view stays where the search left it.
+    pub fn search_close(&mut self) {
+        if let Some(search) = self.search.take() {
+            self.last_search = search.query;
+        }
+    }
+
+    /// Search for something else: goes to the hit nearest to the bottom of
+    /// what is shown.
+    pub fn search_for(&mut self, query: String) -> Found {
+        let Some(search) = &mut self.search else { return Found::Nothing };
+        search.query = query;
+        search.at = None;
+        search.stale = true;
+        self.search_step(true)
+    }
+
+    /// Go to the next hit: an older one (up) or a newer one (down).
+    pub fn search_step(&mut self, older: bool) -> Found {
+        self.search_refresh();
+        let rows = usize::from(self.rows.max(1));
+        let offset = self.parser.screen().scrollback();
+        let Some(search) = &mut self.search else { return Found::Nothing };
+        let count = search.hits.len();
+        if count == 0 {
+            search.at = None;
+            return Found::Nothing;
+        }
+        let top = search.history.saturating_sub(offset);
+        let (next, wrapped) = match search.at {
+            Some(i) if older => ((i + count - 1) % count, i == 0),
+            Some(i) => ((i + 1) % count, i + 1 == count),
+            // Nothing chosen yet: start from what is on screen.
+            None if older => match search.hits.iter().rposition(|h| h.line < top + rows) {
+                Some(i) => (i, false),
+                None => (count - 1, true),
+            },
+            None => match search.hits.iter().position(|h| h.line >= top) {
+                Some(i) => (i, false),
+                None => (0, true),
+            },
+        };
+        search.at = Some(next);
+        let (line, history) = (search.hits[next].line, search.history);
+        if line < top || line >= top + rows {
+            // Put the line in the middle of the pane.
+            let top = line.saturating_sub(rows / 2);
+            self.parser.screen_mut().set_scrollback(history.saturating_sub(top));
+        }
+        self.selection = None;
+        if wrapped && count > 1 { Found::Wrapped } else { Found::Hit }
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         let ((r0, c0), (r1, c1)) = sel.ordered();
@@ -537,6 +769,10 @@ impl Session {
             Target::Local => "local shell".to_string(),
             Target::Ssh(h) => h.name.clone(),
             Target::Tool(h) => format!("scp {}", h.name),
+            Target::Program(p) => match &p.host {
+                Some(h) => format!("{} {}", p.name, h.name),
+                None => p.name.clone(),
+            },
         }
     }
 }

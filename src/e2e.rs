@@ -1398,13 +1398,13 @@ fn shortcut_keys_are_highlighted_in_the_hints() {
     // The sidebar has the focus: its keys, the prefix and the mouse.
     assert!(env.app.focus == crate::app::Focus::Sidebar);
     let (text, lit) = bar(&mut env, 260);
-    assert!(text.starts_with(" Enter connect  v/s split  g grid  f sftp  a add"), "{text}");
+    assert!(text.starts_with(" Enter connect  v/s split  g grid  f sftp  o programs  p password  a add"), "{text}");
     assert!(text.trim_end().ends_with("? help  q quit  Ctrl+B prefix  right-click menu"), "{text}");
-    assert_eq!(lit, "Enterv/sgfaned/ixb?qCtrl+Bright-click");
+    assert_eq!(lit, "Enterv/sgfopaned/ixb?qCtrl+Bright-click");
     env.key(KeyCode::Char('/'));
     let (text, lit) = bar(&mut env, 110);
-    assert_eq!(text.trim(), "type to filter  Enter keep  Esc clear");
-    assert_eq!(lit, "EnterEsc");
+    assert_eq!(text.trim(), "type to search  Enter open  Tab keep  Esc clear");
+    assert_eq!(lit, "EnterTabEsc");
     env.key(KeyCode::Esc);
 
     env.ctrl('b');
@@ -1413,9 +1413,9 @@ fn shortcut_keys_are_highlighted_in_the_hints() {
     assert_eq!(lit, "|-arrowsCtrl+arrowsxzS", "only the keys are in colour");
     // Too narrow for all of them: cut between two hints, never inside one.
     assert!(text.trim_end().ends_with("z zoom  S sync input \u{2026}"), "{text}");
-    let (text, lit) = bar(&mut env, 260);
-    assert!(text.trim_end().ends_with(", settings  ? help  q quit"), "{text}");
-    assert!(lit.ends_with("n/p/1-9fgrmtb,?q"), "{lit}");
+    let (text, lit) = bar(&mut env, 300);
+    assert!(text.trim_end().ends_with(", settings  T themes  ? help  q quit"), "{text}");
+    assert!(lit.ends_with("n/p/1-9fgeF3rmtb,T?q"), "{lit}");
 
     // A message does not hide them; it is there again once a key was chosen.
     env.app.notify("something happened".to_string());
@@ -1463,4 +1463,643 @@ fn line_drawing_character_set() {
     }
     // Windows: let the pane's process end before the pane goes away.
     env.pump("pty exit", |e| e.screen().contains("closed"));
+}
+
+/// The session of a terminal pane.
+fn term(env: &mut Env, pane: crate::layout::PaneId) -> &mut crate::session::Session {
+    match env.app.panes.get_mut(&pane) {
+        Some(PaneKind::Term(s)) => s,
+        _ => panic!("not a terminal pane"),
+    }
+}
+
+/// Have all programs in the panes ended?
+fn all_ended(env: &Env) -> bool {
+    env.app.panes.values().all(|pane| matches!(pane, PaneKind::Term(s) if !s.is_alive()))
+}
+
+/// A command line that prints `text` and ends.
+fn say(text: &str) -> String {
+    if cfg!(windows) { format!("cmd /c echo {text}") } else { format!("sh -c 'echo {text}'") }
+}
+
+#[test]
+fn colour_themes_are_listed_previewed_and_chosen() {
+    use ratatui::style::Color;
+    let mut env = setup("themes", false);
+    env.app.config.file = Some(env.dir.join("config.json"));
+    let default = env.app.theme;
+    assert_eq!(default, crate::theme::Theme::resolve("default", &[], &Default::default()).0);
+    // (The program's name in the tab bar is in the accent colour.)
+    let accent = |env: &mut Env| env.buffer(110)[(1, 0)].fg;
+    let theme_keys = |env: &mut Env, downs: usize| {
+        env.ctrl('b');
+        env.key(KeyCode::Char('T'));
+        for _ in 0..downs {
+            env.key(KeyCode::Down);
+        }
+    };
+
+    // Prefix T: the list of themes, the one in use selected.
+    theme_keys(&mut env, 0);
+    let screen = env.screen();
+    for text in ["Colour theme", "solarized dark", "blackboard", "New theme ...", "e edit  n copy  d remove"] {
+        assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+    }
+    assert_eq!(accent(&mut env), default.accent);
+    // Moving through it shows each theme at once, without choosing it.
+    env.key(KeyCode::Down);
+    assert_eq!(accent(&mut env), Color::Indexed(25), "light");
+    env.key(KeyCode::Down);
+    let buf = env.buffer(110);
+    let workspace = env.app.geom.workspace;
+    let solarized = Color::Rgb(0x00, 0x2b, 0x36);
+    assert_eq!(buf[(workspace.right() - 1, workspace.bottom() - 1)].bg, solarized, "the whole screen is painted");
+    assert_eq!((env.app.theme, env.app.config.settings.theme.as_str()), (default, "default"));
+    // Esc leaves everything as it was.
+    env.key(KeyCode::Esc);
+    assert!(env.app.modals.is_empty());
+    assert_eq!(accent(&mut env), default.accent);
+
+    // Enter chooses, for now and for the next start.
+    theme_keys(&mut env, 2);
+    env.key(KeyCode::Enter);
+    assert_eq!(env.app.config.settings.theme, "solarized dark");
+    assert_eq!(env.app.theme.bg, solarized);
+    assert!(env.status_bar(110).0.contains("Colour theme: solarized dark"));
+    let saved = std::fs::read_to_string(env.dir.join("config.json")).unwrap();
+    assert!(saved.contains("\"theme\": \"solarized dark\""), "{saved}");
+    // The list opens where the theme in use is; blackboard is five further down.
+    theme_keys(&mut env, 5);
+    env.key(KeyCode::Enter);
+    assert_eq!(env.app.config.settings.theme, "blackboard");
+    assert_eq!(env.app.theme.bg, Color::Rgb(0x0c, 0x10, 0x21));
+
+    // The settings have the theme as their last field.
+    env.ctrl('b');
+    env.key(KeyCode::Char(','));
+    assert!(env.screen().contains("Colour theme"));
+    for _ in 0..10 {
+        env.key(KeyCode::Tab);
+    }
+    env.key(KeyCode::Left);
+    env.key(KeyCode::Enter);
+    assert!(env.app.modals.is_empty(), "{}", env.screen());
+    assert_eq!(env.app.config.settings.theme, "dracula");
+
+    // Single colours can be replaced in config.json; what cannot be used is named.
+    let colors = &mut env.app.config.settings.colors;
+    colors.insert("accent".into(), "#ff0000".into());
+    colors.insert("key".into(), "no-colour".into());
+    colors.insert("nosuch".into(), "red".into());
+    theme_keys(&mut env, 0);
+    env.key(KeyCode::Enter);
+    assert_eq!(env.app.theme.accent, Color::Rgb(255, 0, 0));
+    let (text, _) = env.status_bar(110);
+    assert!(text.contains("cannot use these colours") && text.contains("key") && text.contains("nosuch"), "{text}");
+}
+
+#[test]
+fn theme_editor_makes_changes_and_removes_themes() {
+    use crate::app::EditorInput;
+    use ratatui::style::Color;
+    let mut env = setup("editor", false);
+    env.app.config.file = Some(env.dir.join("config.json"));
+    let default = env.app.theme;
+    fn editor(env: &mut Env) -> &mut crate::app::ThemeEditor {
+        match env.app.modals.last_mut() {
+            Some(Modal::Theme(editor)) => editor,
+            _ => panic!("the theme editor is not open"),
+        }
+    }
+    let retype = |env: &mut Env, key: char, text: &str| {
+        env.key(KeyCode::Char(key));
+        env.ctrl('u');
+        env.type_text(text);
+        env.key(KeyCode::Enter);
+    };
+    let colour = |env: &mut Env, text: &str| {
+        env.key(KeyCode::Enter);
+        env.type_text(text);
+        env.key(KeyCode::Enter);
+    };
+    // The list of themes, `ups` entries above the one in use (it goes round).
+    let list = |env: &mut Env, ups: usize| {
+        env.ctrl('b');
+        env.key(KeyCode::Char('T'));
+        for _ in 0..ups {
+            env.key(KeyCode::Up);
+        }
+    };
+
+    // "New theme ..." (the last entry) starts from the theme in use.
+    list(&mut env, 1);
+    env.key(KeyCode::Enter);
+    let screen = env.screen();
+    for text in ["New theme", "Name  default copy", "a copy of default", "focused borders, active tab", "type a colour"] {
+        assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+    }
+    // Enter on a part: type its colour. The whole screen shows it at once.
+    env.key(KeyCode::Down);
+    env.key(KeyCode::Down);
+    colour(&mut env, "#ff8800");
+    assert_eq!(editor(&mut env).theme.accent, Color::Rgb(255, 136, 0));
+    assert_eq!(env.buffer(110)[(1, 0)].fg, Color::Rgb(255, 136, 0), "the tab bar behind the editor");
+    assert_eq!(env.app.theme, default, "nothing is kept before it is saved");
+    assert!(env.screen().contains("#ff8800") && env.screen().contains("changed"));
+    // What is no colour is not taken.
+    colour(&mut env, "chalk");
+    assert!(env.screen().contains("'chalk' is no colour"));
+    assert!(editor(&mut env).input.is_some());
+    env.key(KeyCode::Esc);
+    assert!(editor(&mut env).input.is_none() && editor(&mut env).theme.accent == Color::Rgb(255, 136, 0));
+    // r g b: a little more of each; R G B: less.
+    for key in ['b', 'R', 'g'] {
+        env.key(KeyCode::Char(key));
+    }
+    assert_eq!(editor(&mut env).theme.accent, Color::Rgb(247, 144, 8));
+    // c / v carry a colour to another part; t is the terminal's own, d what it was.
+    env.key(KeyCode::Char('c'));
+    env.key(KeyCode::Down);
+    env.key(KeyCode::Char('v'));
+    assert_eq!(editor(&mut env).theme.on_accent, Color::Rgb(247, 144, 8));
+    env.key(KeyCode::Char('t'));
+    assert_eq!(editor(&mut env).theme.on_accent, Color::Reset);
+    assert!(env.screen().contains("terminal's own"));
+    env.key(KeyCode::Char('d'));
+    assert_eq!(editor(&mut env).theme.on_accent, default.on_accent);
+    // A palette colour is turned into red, green and blue to be changed.
+    env.key(KeyCode::Char('r'));
+    assert_eq!(editor(&mut env).theme.on_accent, Color::Rgb(8, 0, 0));
+    env.key(KeyCode::Char('d'));
+
+    // The sixteen colours of the panes are the terminal's until one is set.
+    env.key(KeyCode::End);
+    let screen = env.screen();
+    assert!(screen.contains("in panes: bright white") && screen.contains("The panes use the terminal's"), "{screen}");
+    assert_eq!(editor(&mut env).theme.ansi, None);
+    colour(&mut env, "#fefefe");
+    let ansi = editor(&mut env).theme.ansi.expect("a palette of its own");
+    assert_eq!((ansi[15], ansi[1]), (Color::Rgb(254, 254, 254), Color::Indexed(1)));
+    env.key(KeyCode::Char('a'));
+    assert_eq!(editor(&mut env).theme.ansi, None, "a: all the terminal's again");
+    env.key(KeyCode::Char('a'));
+    assert_eq!(editor(&mut env).theme.ansi.unwrap()[15], Color::Indexed(15));
+
+    // The name: not a built-in one.
+    retype(&mut env, 'n', "Nord");
+    env.key(KeyCode::Char('s'));
+    assert!(env.screen().contains("'Nord' is a built-in theme"), "{}", env.screen());
+    retype(&mut env, 'n', "Chalk");
+    env.key(KeyCode::Char('s'));
+    assert!(env.app.modals.is_empty(), "{}", env.screen());
+    assert_eq!(env.app.config.themes.len(), 1);
+    assert_eq!((env.app.config.settings.theme.as_str(), env.app.theme.accent), ("Chalk", Color::Rgb(247, 144, 8)));
+    assert!(env.status_bar(110).0.contains("Theme 'Chalk' saved"));
+    let saved = std::fs::read_to_string(env.dir.join("config.json")).unwrap();
+    assert!(saved.contains("\"themes\"") && saved.contains("\"accent\": \"#f79008\""), "{saved}");
+    // It is read back as it was saved.
+    let back: Config = serde_json::from_str(&saved).unwrap();
+    assert_eq!(crate::theme::Theme::resolve("chalk", &back.themes, &Default::default()), (env.app.theme, vec![]));
+
+    // It is in the list, after the built-in ones. "e" changes it.
+    list(&mut env, 0);
+    assert!(env.screen().contains("Chalk  (yours)"));
+    env.key(KeyCode::Char('e'));
+    let screen = env.screen();
+    assert!(screen.contains("Edit theme") && screen.contains("Name  Chalk"), "{screen}");
+    env.key(KeyCode::Down);
+    colour(&mut env, "17");
+    // Esc with changes asks first.
+    env.key(KeyCode::Esc);
+    assert!(env.screen().contains("Theme not saved"));
+    env.key(KeyCode::Char('n'));
+    assert_eq!(editor(&mut env).theme.bg, Color::Indexed(17));
+    env.key(KeyCode::Esc);
+    env.key(KeyCode::Char('y'));
+    assert!(env.app.modals.is_empty() && env.app.theme.bg == Color::Reset);
+    // Saved, it replaces the theme it was.
+    list(&mut env, 0);
+    env.key(KeyCode::Char('e'));
+    env.key(KeyCode::Down);
+    colour(&mut env, "17");
+    env.key(KeyCode::Char('s'));
+    assert_eq!((env.app.config.themes.len(), env.app.theme.bg), (1, Color::Indexed(17)));
+
+    // "n" makes a copy; two themes cannot have one name.
+    list(&mut env, 0);
+    env.key(KeyCode::Char('n'));
+    assert!(env.screen().contains("Name  Chalk copy"));
+    env.key(KeyCode::Char('s'));
+    assert_eq!(env.app.config.themes.len(), 2);
+    assert_eq!(env.app.config.settings.theme, "Chalk copy");
+    list(&mut env, 0);
+    env.key(KeyCode::Char('n'));
+    assert!(env.screen().contains("Name  Chalk copy copy"));
+    retype(&mut env, 'n', "chalk");
+    env.key(KeyCode::Char('s'));
+    assert!(env.screen().contains("There is a theme called 'chalk' already"));
+    env.key(KeyCode::Esc);
+    env.key(KeyCode::Char('y'));
+    assert!(env.app.modals.is_empty() && env.app.config.themes.len() == 2);
+
+    // A built-in theme is edited as a copy, and cannot be removed.
+    let built_in = crate::theme::names().len();
+    list(&mut env, built_in + 1);
+    env.key(KeyCode::Char('e'));
+    let screen = env.screen();
+    assert!(screen.contains("New theme") && screen.contains("Name  default copy"), "{screen}");
+    env.key(KeyCode::Esc);
+    assert!(env.app.modals.is_empty(), "unchanged: closed without asking");
+    list(&mut env, built_in + 1);
+    env.key(KeyCode::Char('d'));
+    assert!(env.status_bar(110).0.contains("'default' is built in"));
+    // One of the user's can; the theme in use falls back to the default.
+    list(&mut env, 0);
+    env.key(KeyCode::Char('d'));
+    assert!(env.screen().contains("Remove the theme 'Chalk copy'?"));
+    env.key(KeyCode::Char('y'));
+    assert_eq!(env.app.config.themes.len(), 1);
+    assert_eq!((env.app.config.settings.theme.as_str(), env.app.theme), ("default", default));
+
+    // The mouse: a click selects a part, a second one starts typing.
+    list(&mut env, 2);
+    env.key(KeyCode::Char('e'));
+    assert!(env.screen().contains("Name  Chalk"));
+    let row = env.app.geom.theme_rows.iter().find(|(_, part)| *part == 5).unwrap().0;
+    env.click(MouseButton::Left, row.x + 3, row.y);
+    assert!(editor(&mut env).sel == 5 && editor(&mut env).input.is_none());
+    env.click(MouseButton::Left, row.x + 3, row.y);
+    assert!(matches!(editor(&mut env).input, Some((EditorInput::Color, _))));
+    env.type_text("#123456");
+    env.key(KeyCode::Enter);
+    assert_eq!(editor(&mut env).theme.bar_fg, Color::Rgb(0x12, 0x34, 0x56));
+    // "colors" in config.json wins over any theme: said where it matters.
+    env.app.config.settings.colors.insert("bar_fg".into(), "red".into());
+    assert!(env.screen().contains("\"colors\" in config.json sets this one"));
+}
+
+#[test]
+fn connection_list_search_names_only_and_quick_view() {
+    use crate::config::{Folder, Node};
+    let mut env = setup("list", false);
+    env.app.config.file = Some(env.dir.join("config.json"));
+    let base = Host { has_secret: false, port: 22, ..env.host(Backend::Native) };
+    let host = |name: &str, addr: &str, user: &str, note: &str| {
+        Node::Host(Host {
+            id: name.into(),
+            name: name.into(),
+            host: addr.into(),
+            user: user.into(),
+            description: note.into(),
+            ..base.clone()
+        })
+    };
+    env.app.config.nodes = vec![
+        Node::Folder(Folder {
+            name: "prod".into(),
+            expanded: true,
+            children: vec![
+                host("web1", "10.0.0.5", "deploy", "nginx front"),
+                host("db1", "10.0.0.6", "postgres", "database"),
+            ],
+        }),
+        // (Nothing listens on port 1: opening it fails at once.)
+        Node::Host(Host { id: "lab".into(), name: "lab".into(), port: 1, ..base.clone() }),
+    ];
+    let all = ["prod", "  web1", "  db1", "lab"];
+    assert_eq!(env.folder_names(), all);
+
+    // The quick view under the list: what the selected row is.
+    let screen = env.screen();
+    assert!(screen.contains("/ search") && screen.contains("deploy@10.0.0.5"), "{screen}");
+    assert!(screen.contains("Quick view") && screen.contains("2 connection(s)"), "{screen}");
+    env.key(KeyCode::Down);
+    let screen = env.screen();
+    for line in ["Name  web1", "Host  10.0.0.5", "Port  22", "User  deploy", "Auth  password", "Note  nginx front"] {
+        assert!(screen.contains(line), "missing {line:?} in\n{screen}");
+    }
+    let tall = env.app.geom.sidebar_list.height;
+    env.key(KeyCode::Char('I'));
+    assert!(!env.screen().contains("Host  10.0.0.5") && !env.app.config.settings.quick_view);
+    assert!(env.app.geom.sidebar_list.height > tall, "the list gets the room");
+    env.key(KeyCode::Char('I'));
+    assert!(env.screen().contains("Host  10.0.0.5"));
+
+    // Names only.
+    env.key(KeyCode::Char('D'));
+    let screen = env.screen();
+    assert!(!screen.contains("deploy@10.0.0.5") && screen.contains("web1"), "{screen}");
+    let saved = std::fs::read_to_string(env.dir.join("config.json")).unwrap();
+    assert!(saved.contains("\"list_details\": false"), "{saved}");
+    env.key(KeyCode::Char('D'));
+    assert!(env.screen().contains("deploy@10.0.0.5"));
+
+    // Search: any case, in the description too; the folders stay for context.
+    env.key(KeyCode::Char('/'));
+    env.type_text("FRONT");
+    assert_eq!(env.folder_names(), ["prod", "  web1"]);
+    let screen = env.screen();
+    assert!(screen.contains("/FRONT") && screen.contains("1 found"), "{screen}");
+    env.key(KeyCode::Esc);
+    assert_eq!(env.folder_names(), all);
+    // Every word has to be found, each anywhere.
+    env.key(KeyCode::Char('/'));
+    env.type_text("10.0 postgres");
+    assert_eq!(env.folder_names(), ["prod", "  db1"]);
+    env.key(KeyCode::Esc);
+    // A folder that is found shows all it holds. Tab keeps the result.
+    env.ctrl('f');
+    env.type_text("prod");
+    assert_eq!(env.folder_names(), ["prod", "  web1", "  db1"]);
+    env.key(KeyCode::Tab);
+    assert!(!env.app.sidebar.filtering && env.app.sidebar.filter == "prod");
+    assert!(env.screen().contains("2 found"));
+    env.key(KeyCode::Esc);
+    assert_eq!(env.folder_names(), all);
+    env.key(KeyCode::Char('/'));
+    env.type_text("zzz");
+    assert!(env.screen().contains("Nothing found."));
+    env.key(KeyCode::Esc);
+
+    // A click on the search line starts it; Enter opens what was found.
+    let line = env.app.geom.sidebar_search;
+    env.click(MouseButton::Left, line.x + 3, line.y);
+    assert!(env.app.sidebar.filtering);
+    env.type_text("lab");
+    assert_eq!(env.folder_names(), ["lab"]);
+    env.key(KeyCode::Enter);
+    assert_eq!(env.app.tabs.len(), 1, "the connection was opened");
+    assert!(!env.app.sidebar.filtering && env.app.sidebar.filter.is_empty());
+    assert_eq!(env.folder_names(), all);
+    assert_eq!(env.app.window_title(), "lab - Alis");
+}
+
+#[test]
+fn stored_password_is_shown_only_with_a_master_password() {
+    let mut env = setup("reveal", false);
+    env.app.config.nodes = vec![crate::config::Node::Host(env.host(Backend::Native))];
+
+    // No vault at all: explained, with the way to a master password.
+    env.key(KeyCode::Char('p'));
+    let screen = env.screen();
+    assert!(screen.contains("A master password is needed") && screen.contains("no password vault yet"), "{screen}");
+    env.key(KeyCode::Char('y'));
+    assert!(env.screen().contains("Create password vault"));
+    env.key(KeyCode::Esc);
+    assert!(env.app.modals.is_empty());
+
+    // A vault that opens by itself (no master password): refused as well.
+    env.app.vault.create("").unwrap();
+    env.app.vault.set("host-1", Secret { password: PASSWORD.into(), passphrase: "key-phrase".into() }).unwrap();
+    assert!(env.app.vault.is_unlocked() && env.app.vault.is_keyfile());
+    env.key(KeyCode::Char('p'));
+    let screen = env.screen();
+    assert!(screen.contains("A master password is needed") && screen.contains("opens by itself"), "{screen}");
+    assert!(!screen.contains(PASSWORD));
+    // "Set master password" leads to the form for it.
+    env.key(KeyCode::Enter);
+    assert!(env.screen().contains("Vault master password"));
+    env.type_text("master-pw");
+    env.key(KeyCode::Tab);
+    env.type_text("master-pw");
+    env.key(KeyCode::Enter);
+    assert!(env.app.modals.is_empty() && !env.app.vault.is_keyfile(), "{}", env.screen());
+
+    // A locked vault is opened first, then the password is shown.
+    env.app.vault.lock();
+    env.key(KeyCode::Char('p'));
+    assert!(!env.screen().contains(PASSWORD));
+    env.type_text("master-pw");
+    env.key(KeyCode::Enter);
+    let screen = env.screen();
+    assert!(screen.contains("Stored for testbox"), "{screen}");
+    assert!(screen.contains(&format!("Password:  {PASSWORD}")) && screen.contains("Key passphrase:  key-phrase"));
+    // "Copy" takes the password; closing leaves nothing of it on screen.
+    env.key(KeyCode::Char('c'));
+    assert_eq!(env.app.clipboard.as_deref(), Some(PASSWORD));
+    assert!(env.app.modals.is_empty() && !env.screen().contains(PASSWORD));
+    env.key(KeyCode::Char('p'));
+    assert!(env.screen().contains(PASSWORD));
+    env.key(KeyCode::Esc);
+    assert!(env.app.modals.is_empty() && !env.screen().contains(PASSWORD));
+
+    // The context menu has it too; a connection without one says so.
+    env.app.vault.remove("host-1").unwrap();
+    let list = env.app.geom.sidebar_list;
+    env.click(MouseButton::Right, list.x + 3, list.y);
+    assert!(env.screen().contains("Show password"));
+    let Some(Modal::Menu(menu)) = env.app.modals.last() else { panic!("expected a menu") };
+    let entry = menu.items.iter().position(|(label, _)| label == "Show password").unwrap();
+    let rect = env.app.geom.menu_items[entry].0;
+    env.click(MouseButton::Left, rect.x + 2, rect.y);
+    assert!(env.app.modals.is_empty());
+    assert!(env.status_bar(110).0.contains("No password is stored for 'testbox'"));
+}
+
+#[test]
+fn scrollback_search_finds_scrolls_and_highlights() {
+    let mut env = setup("search", false);
+    env.app.config.settings.shell = say("ready");
+    env.app.open_local(Place::NewTab);
+    env.pump("pty exit", |e| e.screen().contains("closed"));
+    let pane = env.app.focused_pane().unwrap();
+    let mut text = String::new();
+    for i in 0..200 {
+        let mark = if [7, 99, 198].contains(&i) { " a Needle here" } else { "" };
+        text.push_str(&format!("row {i}{mark}\r\n"));
+    }
+    env.app.handle(AppEvent::Output(pane, text.into_bytes()));
+    // Prefix F3 opens the search bar in the pane's bottom border.
+    env.ctrl('b');
+    env.key(KeyCode::F(3));
+    let screen = env.screen();
+    assert!(screen.contains("Search:") && screen.contains("type what to find"), "{screen}");
+    assert!(env.status_bar(110).0.contains("type to search this pane"));
+    // Typing searches at once, whatever the case; the newest hit comes first.
+    env.type_text("needle");
+    let screen = env.screen();
+    assert!(screen.contains("Search: needle") && screen.contains(" 3/3 "), "{screen}");
+    assert!(screen.contains("row 198 a Needle here") && term(&mut env, pane).parser.screen().scrollback() == 0);
+    // Enter: the one before, scrolled into view and marked.
+    env.key(KeyCode::Enter);
+    let buf = env.buffer(110);
+    let accent = env.app.theme.accent;
+    let rows: Vec<(String, String)> = (0..buf.area.height)
+        .map(|y| {
+            let cells = (0..buf.area.width).map(|x| &buf[(x, y)]);
+            let marked = cells.clone().filter(|c| c.bg == accent).map(|c| c.symbol()).collect();
+            (cells.map(|c| c.symbol()).collect(), marked)
+        })
+        .collect();
+    let row = rows.iter().find(|(text, _)| text.contains("row 99 a Needle here")).expect("the hit is on screen");
+    assert_eq!(row.1, "Needle", "the hit is marked, and nothing else in its line");
+    assert!(rows.iter().any(|(text, _)| text.contains(" 2/3 ")));
+    assert!(term(&mut env, pane).parser.screen().scrollback() > 0);
+    env.key(KeyCode::Up);
+    assert!(env.screen().contains("row 7 a Needle here") && env.screen().contains(" 1/3 "));
+    // Past the oldest it starts again from the newest, and says so.
+    env.key(KeyCode::F(3));
+    assert!(env.screen().contains(" 3/3 ") && env.screen().contains("row 198 a Needle here"));
+    assert!(env.status_bar(110).0.contains("Search went round"));
+    env.key(KeyCode::Down);
+    assert!(env.screen().contains(" 1/3 "));
+    env.key(KeyCode::Down);
+    assert!(env.screen().contains(" 2/3 ") && env.screen().contains("row 99 a Needle here"));
+
+    // Nothing of the typing reaches the pane; what is not there is said.
+    env.type_text("x");
+    assert!(env.screen().contains("not found"));
+    env.key(KeyCode::Backspace);
+    assert!(env.screen().contains("/3 "));
+    // New output is searched as it comes.
+    env.app.handle(AppEvent::Output(pane, b"one more needle\r\n".to_vec()));
+    let _ = env.screen();
+    assert_eq!(term(&mut env, pane).search.as_ref().unwrap().hits.len(), 4);
+
+    // Esc closes the bar; the next search starts with the same text.
+    env.key(KeyCode::Esc);
+    assert!(term(&mut env, pane).search.is_none() && !env.screen().contains("Search:"));
+    env.ctrl('b');
+    env.key(KeyCode::Char('/'));
+    assert!(env.screen().contains("Search: needle"));
+    env.key(KeyCode::Esc);
+
+    // Only terminal panes can be searched.
+    env.app.close_pane(pane);
+    env.ctrl('b');
+    env.key(KeyCode::F(3));
+    assert!(env.status_bar(110).0.contains("Search works in terminal panes"));
+}
+
+#[test]
+fn external_programs_run_in_panes_and_windows() {
+    use crate::config::{Node, Tool, ToolPlace};
+    let mut env = setup("tools", false);
+    env.app.config.file = Some(env.dir.join("config.json"));
+    env.app.config.nodes = vec![Node::Host(Host { port: 2222, ..env.host(Backend::Native) })];
+
+    // Sidebar "o": the list of programs, empty so far. Add one.
+    env.key(KeyCode::Char('o'));
+    let screen = env.screen();
+    assert!(screen.contains("Open testbox with") && screen.contains("Add a program ..."), "{screen}");
+    env.key(KeyCode::Enter);
+    assert!(env.screen().contains("New external program"));
+    env.key(KeyCode::Enter);
+    assert!(env.screen().contains("Name and command are both required"));
+    env.type_text("hello");
+    env.key(KeyCode::Tab);
+    env.type_text(&say("hi-{host}-{port}-{user}-{target}"));
+    env.key(KeyCode::Enter);
+    assert!(env.app.modals.is_empty(), "{}", env.screen());
+    assert_eq!(env.app.config.tools.len(), 1);
+    assert!(env.app.config.tools[0].place == ToolPlace::Tab);
+    assert!(std::fs::read_to_string(env.dir.join("config.json")).unwrap().contains("\"tools\""));
+
+    // It runs in a tab of its own, the connection's details filled in.
+    env.key(KeyCode::Char('o'));
+    assert!(env.screen().contains("e edit  d remove"));
+    env.key(KeyCode::Enter);
+    env.pump("the program's output", |e| e.screen().contains("hi-127.0.0.1-2222-tester-tester@127.0.0.1"));
+    assert_eq!(env.app.tabs.len(), 1);
+    assert_eq!(env.app.window_title(), "hello testbox - Alis");
+    env.pump("the program's end", |e| all_ended(e));
+
+    // The prefix has the list for the host of the focused pane.
+    env.ctrl('b');
+    env.key(KeyCode::Char('e'));
+    assert!(env.screen().contains("Open testbox with"));
+    // "e" changes the selected program: have it run in a split.
+    env.key(KeyCode::Char('e'));
+    assert!(env.screen().contains("Edit external program"));
+    env.key(KeyCode::Tab);
+    env.key(KeyCode::Tab);
+    env.key(KeyCode::Right);
+    env.key(KeyCode::Enter);
+    assert!(env.app.config.tools.len() == 1 && env.app.config.tools[0].place == ToolPlace::Split);
+    env.ctrl('b');
+    env.key(KeyCode::Char('e'));
+    env.key(KeyCode::Enter);
+    assert_eq!((env.app.tabs.len(), env.app.panes.len()), (1, 2), "a second pane in the same tab");
+    env.pump("both programs' ends", |e| all_ended(e));
+
+    // {password}: only from a vault with a master password that is open.
+    env.app.config.tools.push(Tool { name: "pw".into(), command: say("pw={password}"), place: ToolPlace::Tab });
+    env.app.focus = crate::app::Focus::Sidebar;
+    env.key(KeyCode::Char('o'));
+    env.key(KeyCode::Down);
+    env.key(KeyCode::Enter);
+    assert!(env.screen().contains("A master password is needed"));
+    env.key(KeyCode::Esc);
+    assert_eq!(env.app.tabs.len(), 1, "nothing was started");
+    env.store_password();
+    env.key(KeyCode::Char('o'));
+    env.key(KeyCode::Down);
+    env.key(KeyCode::Enter);
+    env.pump("the password reaches the program", |e| e.screen().contains(&format!("pw={PASSWORD}")));
+    // (The command line the pane shows has dots in its place.)
+    assert!(env.screen().contains("pw=\u{2022}\u{2022}\u{2022}\u{2022}"), "{}", env.screen());
+    env.pump("the program's end", |e| all_ended(e));
+
+    // A program with a window of its own is started and left alone.
+    let quiet = if cfg!(windows) { "cmd /c exit" } else { "true" };
+    env.app.config.tools.push(Tool { name: "gui".into(), command: quiet.into(), place: ToolPlace::Window });
+    env.app.config.tools.push(Tool {
+        name: "broken".into(),
+        command: "alis-no-such-program {host}".into(),
+        place: ToolPlace::Window,
+    });
+    let (tabs, panes) = (env.app.tabs.len(), env.app.panes.len());
+    let pick = |env: &mut Env, index: usize| {
+        env.app.focus = crate::app::Focus::Sidebar;
+        env.key(KeyCode::Char('o'));
+        for _ in 0..index {
+            env.key(KeyCode::Down);
+        }
+        env.key(KeyCode::Enter);
+    };
+    pick(&mut env, 2);
+    assert!(env.status_bar(110).0.contains("Started gui"), "{}", env.status_bar(110).0);
+    pick(&mut env, 3);
+    assert!(env.status_bar(110).0.contains("cannot start 'alis-no-such-program'"), "{}", env.status_bar(110).0);
+    assert_eq!((env.app.tabs.len(), env.app.panes.len()), (tabs, panes));
+
+    // Without a connection, only programs that need none can be started.
+    env.app.config.nodes.clear();
+    env.app.focus = crate::app::Focus::Sidebar;
+    env.key(KeyCode::Char('o'));
+    assert!(env.screen().contains("External programs"));
+    env.key(KeyCode::Enter);
+    assert!(env.status_bar(110).0.contains("'hello' is for a connection"));
+
+    // "d" removes one, after asking.
+    env.key(KeyCode::Char('o'));
+    env.key(KeyCode::Char('d'));
+    assert!(env.screen().contains("Remove the program 'hello'?"));
+    env.key(KeyCode::Char('y'));
+    assert_eq!(env.app.config.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["pw", "gui", "broken"]);
+}
+
+#[test]
+fn window_title_names_the_active_tab() {
+    let mut env = setup("title", false);
+    assert_eq!(env.app.window_title(), "Alis");
+    env.app.config.settings.shell = say("ready");
+    env.app.open_local(Place::NewTab);
+    assert_eq!(env.app.window_title(), "local shell - Alis");
+    env.app.open_local(Place::NewTab);
+    assert_eq!(env.app.window_title(), "local shell (2/2) - Alis");
+    env.ctrl('b');
+    env.key(KeyCode::Char('1'));
+    assert_eq!(env.app.window_title(), "local shell (1/2) - Alis");
+    env.pump("pty exits", |e| {
+        e.ctrl('b');
+        e.key(KeyCode::Char('n'));
+        e.screen().contains("closed")
+    });
+    env.pump("pty exits", |e| {
+        e.ctrl('b');
+        e.key(KeyCode::Char('n'));
+        e.screen().contains("closed")
+    });
 }
